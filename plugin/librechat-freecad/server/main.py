@@ -71,9 +71,22 @@ if worker_socket:
         return await submit_model(worker_socket, {"operation": "build_script", "source": source,
                                                  "parent_model_id": parent_model_id})
 
+    if os.getenv("FREECAD_PYTHON_SANDBOX") == "1":
+        @mcp.tool()
+        async def build_freecad_python(source: str, parent_model_id: str | None = None) -> dict:
+            """Build a headless FreeCAD Python script in an isolated worker (5,000 UTF-8 bytes).
+
+            Import FreeCAD and Part, and assign a valid Part.Shape containing solids to result.
+            Use millimetres. Do not use GUI, network, additional packages or external files.
+            Exports remain private; use share_model only when explicitly requested.
+            For an update, read the previous source and submit the entire revision.
+            """
+            return await submit_model(worker_socket, {"operation": "build_python", "source": source,
+                                                     "parent_model_id": parent_model_id})
+
     @mcp.tool()
     async def get_cad_script(model_id: str) -> dict:
-        """Read the exact CAD script for a model created with build_cad_script."""
+        """Read the exact source and language of a model created with a script."""
         return await submit_model(worker_socket, {"operation": "read_script", "model_id": model_id})
 
     @mcp.tool()

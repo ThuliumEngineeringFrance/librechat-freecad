@@ -15,7 +15,9 @@ from uuid import uuid4
 
 from .parameters import FIELDS, load_request
 from .shares import FORMATS, MODEL_ID, publish
-from .cad_script import MAX_SOURCE_BYTES, SOURCE_NAME, parse
+from .cad_script import SOURCE_NAME, parse
+from .sandbox_service import MAX_PYTHON_BYTES, unpack_exports
+from .sandbox_runner import HEADER
 
 
 MAX_MODELS = 32
@@ -24,7 +26,7 @@ BUILD_TIMEOUT = 25
 MAX_WIRE_BYTES = 32768
 
 
-def process_request(data, store, build, *, source=None, parent=None):
+def process_request(data, store, build, *, source=None, parent=None, language="cad"):
     with TemporaryDirectory(prefix=".request-", dir=store) as staging:
         root = Path(staging)
         request_file = root / (SOURCE_NAME if source is not None else "request.json")
@@ -33,8 +35,13 @@ def process_request(data, store, build, *, source=None, parent=None):
                 request_file.write_bytes(data)
                 request = load_request(request_file)
             else:
-                parse(source)
-                request_file.write_bytes(source.encode("utf-8"))
+                encoded = source.encode("utf-8")
+                if language == "python":
+                    if not source.strip() or len(encoded) > MAX_PYTHON_BYTES or b"\x00" in encoded:
+                        raise ValueError("Source Python vide, invalide ou supérieure à 5 000 octets.")
+                else:
+                    parse(source)
+                request_file.write_bytes(encoded)
         except ValueError as exc:
             return {"status": "invalid", "message": str(exc)}
         if sum(1 for path in store.iterdir() if path.name.startswith("model-")) >= MAX_MODELS:
@@ -49,7 +56,8 @@ def process_request(data, store, build, *, source=None, parent=None):
             model_id = f"model-{uuid4().hex}"
             if source is not None:
                 (output / SOURCE_NAME).write_bytes(source.encode("utf-8"))
-                (output / "revision.json").write_text(json.dumps({"parent_model_id": parent}), encoding="utf-8")
+                (output / "revision.json").write_text(
+                    json.dumps({"parent_model_id": parent, "language": language}), encoding="utf-8")
             output.rename(store / model_id)
         except subprocess.TimeoutExpired:
             return {"status": "failed", "message": "Délai de génération FreeCAD dépassé."}
@@ -59,7 +67,8 @@ def process_request(data, store, build, *, source=None, parent=None):
 
     if source is not None:
         return {"status": "generated", "model_id": model_id, "parent_model_id": parent,
-                "units": "mm", "script_available": True, "available_formats": [*FORMATS, "python"],
+                "units": "mm", "script_available": True, "language": language,
+                "available_formats": [*FORMATS, "python"],
                 "downloads_available": False}
     return {
         "status": "generated",
@@ -83,6 +92,36 @@ def run_worker(request_file, output):
     )
 
 
+def run_isolated(endpoint, request_file, output):
+    deadline = monotonic() + BUILD_TIMEOUT
+    limit = MAX_MODEL_BYTES + HEADER.size
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(BUILD_TIMEOUT)
+            client.connect(str(endpoint))
+            client.sendall(request_file.read_bytes())
+            client.shutdown(socket.SHUT_WR)
+            data = bytearray()
+            while len(data) <= limit:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                client.settimeout(remaining)
+                chunk = client.recv(min(65536, limit + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+    except TimeoutError as exc:
+        raise subprocess.TimeoutExpired("FreeCAD isolé", BUILD_TIMEOUT) from exc
+    try:
+        exports = list(unpack_exports(data))
+    except ValueError as exc:
+        raise OSError("Réponse invalide du service FreeCAD isolé") from exc
+    output.mkdir()
+    for name, contents in exports:
+        (output / name).write_bytes(contents)
+
+
 def read_script(store, model_id):
     if not isinstance(model_id, str) or not MODEL_ID.fullmatch(model_id):
         return {"status": "invalid", "message": "Identifiant de modèle invalide."}
@@ -91,10 +130,14 @@ def read_script(store, model_id):
     if model.is_symlink() or source.is_symlink() or not source.is_file():
         return {"status": "unavailable", "message": "Ce modèle n’a pas de script enregistré."}
     with source.open("rb") as file:
-        data = file.read(MAX_SOURCE_BYTES + 1)
-    if len(data) > MAX_SOURCE_BYTES:
+        data = file.read(MAX_PYTHON_BYTES + 1)
+    if len(data) > MAX_PYTHON_BYTES:
         return {"status": "unavailable", "message": "Script enregistré trop grand."}
-    return {"status": "ready", "model_id": model_id, "source": data.decode("utf-8")}
+    metadata = model / "revision.json"
+    language = "cad"
+    if metadata.is_file() and not metadata.is_symlink():
+        language = json.loads(metadata.read_text(encoding="utf-8")).get("language", "cad")
+    return {"status": "ready", "model_id": model_id, "source": data.decode("utf-8"), "language": language}
 
 
 def dispatch(data, server):
@@ -108,14 +151,23 @@ def dispatch(data, server):
         operation = payload["operation"]
         if operation == "read_script" and payload.keys() == {"operation", "model_id"}:
             return read_script(server.store, payload["model_id"])
-        if (operation == "build_script" and payload.keys() == {"operation", "source", "parent_model_id"}
+        if (operation in ("build_script", "build_python")
+                and payload.keys() == {"operation", "source", "parent_model_id"}
                 and isinstance(payload["source"], str)):
+            language = "python" if operation == "build_python" else "cad"
+            build = server.build
+            if language == "python":
+                if server.sandbox is None:
+                    return {"status": "unavailable", "message": "Le calcul Python isolé n’est pas activé."}
+                def build(request_file, output):
+                    run_isolated(server.sandbox, request_file, output)
             parent = payload["parent_model_id"]
             if parent is not None:
                 previous = read_script(server.store, parent)
                 if previous["status"] != "ready":
                     return previous
-            return process_request(data, server.store, server.build, source=payload["source"], parent=parent)
+            return process_request(data, server.store, build, source=payload["source"],
+                                   parent=parent, language=language)
         return {"status": "invalid", "message": "Opération de script invalide."}
     return process_request(data, server.store, server.build)
 
@@ -154,13 +206,14 @@ class RequestHandler(socketserver.BaseRequestHandler):
 class WorkerServer(getattr(socketserver, "UnixStreamServer", socketserver.BaseServer)):
     request_queue_size = 2
 
-    def __init__(self, socket_path, store, build=run_worker, listener=None, share_dir=None, ttl=10):
+    def __init__(self, socket_path, store, build=run_worker, listener=None, share_dir=None, ttl=10, sandbox=None):
         if not hasattr(socketserver, "UnixStreamServer"):
             raise NotImplementedError("Les sockets Unix sont nécessaires")
         self.store = store
         self.build = build
         self.share_dir = share_dir
         self.ttl = ttl
+        self.sandbox = sandbox
         super().__init__(str(socket_path), RequestHandler, bind_and_activate=listener is None)
         if listener is not None:
             self.socket.close()
@@ -174,13 +227,14 @@ def main():
     parser.add_argument("--systemd", action="store_true", help="Utiliser le socket fourni par systemd")
     parser.add_argument("--share-dir", type=Path, help="Dossier public réservé aux copies temporaires")
     parser.add_argument("--share-ttl", type=int, default=10, choices=range(1, 61), metavar="MINUTES")
+    parser.add_argument("--sandbox-socket", type=Path, help="Socket privé du service Python isolé")
     args = parser.parse_args()
     if args.share_dir is not None:
         private, public = args.store.resolve(), args.share_dir.resolve()
         if (args.share_dir.is_symlink() or not public.is_dir()
                 or private.is_relative_to(public) or public.is_relative_to(private)):
             parser.error("Les dossiers de stockage privé et de partage doivent être distincts et non imbriqués")
-    share_options = {"share_dir": args.share_dir, "ttl": args.share_ttl}
+    share_options = {"share_dir": args.share_dir, "ttl": args.share_ttl, "sandbox": args.sandbox_socket}
     if not args.systemd and (args.socket.exists() or args.socket.is_symlink()):
         parser.error("Le chemin du socket existe déjà")
     os.umask(0o077)

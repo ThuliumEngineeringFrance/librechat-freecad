@@ -19,6 +19,16 @@ compose_worker="$librechat/docker-compose.freecad-worker.yaml"
 share_ttl=${FREECAD_SHARE_MINUTES:-0}
 share_dir=/var/lib/librechat-freecad-shares
 cleanup=librechat-freecad-shares-cleanup
+sandbox_enabled=${FREECAD_ENABLE_PYTHON_SANDBOX:-1}
+sandbox_unit=librechat-freecad-sandbox
+sandbox_endpoint="/run/$sandbox_unit/worker.sock"
+sandbox_code="/usr/local/lib/$sandbox_unit"
+sandbox_args=
+case "$sandbox_enabled" in
+    0) ;;
+    1) sandbox_args="--sandbox-socket $sandbox_endpoint" ;;
+    *) fail "FREECAD_ENABLE_PYTHON_SANDBOX doit valoir 0 ou 1." ;;
+esac
 case "$share_ttl" in 0|[1-9]|[1-5][0-9]|60) ;; *) fail "FREECAD_SHARE_MINUTES doit être compris entre 0 et 60.";; esac
 share_args=
 if [ "$share_ttl" -gt 0 ]; then share_args="--share-dir $share_dir --share-ttl $share_ttl"; fi
@@ -53,14 +63,76 @@ check_managed() {
 check_managed "$compose_worker"
 for ext in service socket; do check_managed "/etc/systemd/system/$unit.$ext"; done
 for ext in service timer; do check_managed "/etc/systemd/system/$cleanup.$ext"; done
+check_managed "/etc/systemd/system/$sandbox_unit.socket"
+check_managed "/etc/systemd/system/$sandbox_unit@.service"
+
+if [ "$sandbox_enabled" -eq 1 ]; then
+    [ -x /usr/bin/bwrap ] || fail 'Installer Bubblewrap : sudo apt install bubblewrap (ou utiliser FREECAD_ENABLE_PYTHON_SANDBOX=0 pour le mode restreint).'
+    [ -f /usr/lib/freecad-python3/lib/FreeCAD.so ] || fail 'Le runtime isolé nécessite FreeCAD empaqueté pour Debian.'
+    for probe in --check-timeout ''; do
+        sudo systemd-run --wait --pipe --collect \
+            -p "User=$user" -p "WorkingDirectory=$repo" \
+            -p NoNewPrivileges=yes -p ProtectSystem=strict -p PrivateTmp=yes \
+            -p 'RestrictAddressFamilies=AF_UNIX AF_NETLINK' -p PrivateNetwork=yes \
+            -p MemoryMax=1G -p TasksMax=32 -p RuntimeMaxSec=30s -p KillMode=control-group \
+            /usr/bin/python3 -B -m worker.sandbox_probe ${probe:+"$probe"}
+    done
+    cat > "$scratch/$sandbox_unit.socket" <<EOF
+# Managed by librechat-freecad install-worker.sh
+[Unit]
+Description=Private LibreChat FreeCAD sandbox socket
+
+[Socket]
+ListenStream=$sandbox_endpoint
+SocketUser=$user
+SocketMode=0600
+Accept=yes
+Backlog=1
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+EOF
+    cat > "$scratch/$sandbox_unit@.service" <<EOF
+# Managed by librechat-freecad install-worker.sh
+[Unit]
+Description=Isolated FreeCAD Python job
+
+[Service]
+Type=exec
+DynamicUser=yes
+WorkingDirectory=$sandbox_code
+ExecStart=/usr/bin/python3 -B -m worker.sandbox_service
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=32
+CPUQuota=100%
+RuntimeMaxSec=23s
+KillMode=control-group
+TimeoutStopSec=1s
+LimitCORE=0
+UMask=0077
+EOF
+    systemd-analyze verify "$scratch/$sandbox_unit.socket" "$scratch/$sandbox_unit@.service"
+fi
 
 # Generate a new manifest without rewriting unrelated settings or accepting a different socket.
-"$python" - "$plugin/mcp.json" "$scratch/mcp.json" "$socket" "$share_ttl" <<'PY'
+"$python" - "$plugin/mcp.json" "$scratch/mcp.json" "$socket" "$share_ttl" "$sandbox_enabled" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-source, dest, endpoint, ttl = sys.argv[1:]
+source, dest, endpoint, ttl, sandbox_enabled = sys.argv[1:]
 config = json.loads(Path(source).read_text(encoding="utf-8"))
 server = config["mcpServers"]["freecad3d"]
 if server.get("type") != "stdio":
@@ -73,6 +145,10 @@ if int(ttl):
     env["FREECAD_TEMPORARY_SHARES"] = "1"
 else:
     env.pop("FREECAD_TEMPORARY_SHARES", None)
+if sandbox_enabled == "1":
+    env["FREECAD_PYTHON_SANDBOX"] = "1"
+else:
+    env.pop("FREECAD_PYTHON_SANDBOX", None)
 Path(dest).write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY
 
@@ -131,7 +207,7 @@ User=$user
 WorkingDirectory=$repo
 Environment=PYTHONPATH=$pythonpath
 Environment=HOME=$store
-ExecStart=$python -m worker.socket_service --systemd $socket $store $share_args
+ExecStart=$python -m worker.socket_service --systemd $socket $store $share_args $sandbox_args
 StateDirectory=$unit
 StateDirectoryMode=0700
 UMask=0077
@@ -179,7 +255,37 @@ EOF
 fi
 systemd-analyze verify "$scratch/$unit.service" "$scratch/$unit.socket"
 sudo install -m 0644 "$scratch/$unit.service" "$scratch/$unit.socket" /etc/systemd/system/
+if [ "$sandbox_enabled" -eq 1 ]; then
+    sudo install -d -m 0755 "$sandbox_code/worker"
+    sudo install -m 0644 "$repo/worker/sandbox_probe.py" \
+        "$repo/worker/sandbox_runner.py" "$repo/worker/sandbox_service.py" "$sandbox_code/worker/"
+    sudo install -m 0644 "$scratch/$sandbox_unit.socket" "$scratch/$sandbox_unit@.service" /etc/systemd/system/
+fi
 sudo systemctl daemon-reload
+if [ "$sandbox_enabled" -eq 1 ]; then
+    sudo systemctl enable "$sandbox_unit.socket"
+    sudo systemctl restart "$sandbox_unit.socket"
+    printf '%s\n' 'Vérification du service Python isolé via son socket privé…'
+    if ! (cd "$repo" && /usr/bin/python3 -B - "$sandbox_endpoint" "$scratch" <<'PY'
+from pathlib import Path
+import sys
+
+from worker.socket_service import run_isolated
+
+endpoint, directory = map(Path, sys.argv[1:])
+source = directory / "sandbox-smoke.py"
+source.write_text("import Part\nresult = Part.makeBox(20, 15, 10)\n", encoding="utf-8")
+run_isolated(endpoint, source, directory / "sandbox-exports")
+PY
+    ); then
+        sudo systemctl disable --now "$sandbox_unit.socket"
+        fail 'Le service Python isolé n’a pas passé son test ; vérifier son journal systemd.'
+    fi
+else
+    if [ -f "/etc/systemd/system/$sandbox_unit.socket" ]; then
+        sudo systemctl disable --now "$sandbox_unit.socket"
+    fi
+fi
 if [ "$share_ttl" -gt 0 ]; then
     sudo systemctl start "$cleanup.service"
     sudo systemctl enable --now "$cleanup.timer"
@@ -196,7 +302,10 @@ cat "$scratch/mcp.json" > "$manifest_tmp"
 chmod --reference="$plugin/mcp.json" "$manifest_tmp"
 mv -f -- "$manifest_tmp" "$plugin/mcp.json"
 install -m 0644 "$scratch/compose.yaml" "$compose_worker"
-compose -f "$compose_worker" up -d --no-deps api
+compose -f "$compose_worker" up -d --no-deps --force-recreate api
+if [ "$sandbox_enabled" -eq 1 ]; then
+    printf '%s\n' 'Calcul Python isolé activé. Ajouter build_freecad_python dans l’Agent Builder.'
+fi
 
 # Check access as the effective API user, without spending CPU on a model or creating files.
 compose -f "$compose_worker" exec -T api node -e '

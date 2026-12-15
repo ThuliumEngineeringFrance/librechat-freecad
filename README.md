@@ -205,7 +205,7 @@ Opérations : `box(longueur, largeur, hauteur)`, `cylinder(diamètre, hauteur)`,
 
 #### Prétest Python FreeCAD isolé (Debian 12)
 
-Le plugin n’exécute pas encore de Python libre. Ce prétest lance exclusivement une boîte de contrôle intégrée au dépôt, sans toucher aux modèles ni à LibreChat. Il nécessite le FreeCAD de Debian et `sudo apt install bubblewrap`. Depuis le clone du plugin sur l’hôte, avec le même compte que celui ayant installé le worker :
+Ce prétest lance exclusivement une boîte de contrôle intégrée au dépôt, sans toucher aux modèles ni à LibreChat. Il nécessite le FreeCAD de Debian et `sudo apt install bubblewrap`. Depuis le clone du plugin sur l’hôte, avec le même compte que celui ayant installé le worker :
 
 ```sh
 sudo systemd-run --wait --pipe --collect \
@@ -216,13 +216,36 @@ sudo systemd-run --wait --pipe --collect \
   /usr/bin/python3 -B -m worker.sandbox_probe
 ```
 
-Le test vérifie les espaces de noms, une interface de boucle locale seule, l’absence de chemins et variables hôte ciblés et de privilèges effectifs, puis génère et relit un FCStd, un STEP et un STL dans un `/tmp` limité à 32 Mio. Les exports du test ne sont pas conservés. Ajouter `--kernel-only` pour ne vérifier que l’isolation de base. En cas d’échec, ne pas désactiver les protections ni tenter une exécution hors du bac à sable. Le test ne suffit pas à qualifier la sécurité d’une exécution Python arbitraire et ne change ni les outils MCP ni le déploiement.
+Le test vérifie les espaces de noms, une interface de boucle locale seule, l’absence de chemins et variables hôte ciblés et de privilèges effectifs, puis génère et relit un FCStd, un STEP et un STL dans un `/tmp` limité à 32 Mio. Les exports du test ne sont pas conservés. Le script de contrôle fourni par le dépôt est monté en lecture seule ; le prétest vérifie qu’il ne peut pas l’ouvrir en écriture. Ajouter `--kernel-only` pour ne vérifier que l’isolation de base. Relancer la même commande avec `--check-timeout` à la place pour vérifier qu’après un délai volontairement dépassé, l’arrêt de Bubblewrap ferme aussi le flux détenu par un processus enfant détaché. Ce second test ne charge pas FreeCAD et ne vérifie que ce scénario de terminaison. En cas d’échec, ne pas désactiver les protections ni tenter une exécution hors du bac à sable. Le test ne suffit pas à qualifier la sécurité d’une exécution Python arbitraire et ne change ni les outils MCP ni le déploiement.
 
 En développement Linux, le même prétest accepte `--runtime-prefix` avec le chemin d’un environnement FreeCAD dédié (contenant `bin/python` et `lib/FreeCAD.so`). Seul cet environnement est monté en lecture seule sous `/runtime` en plus des dépendances système du prétest. Ne pas passer un dossier personnel ou partagé en guise d’environnement. Ce mode ne valide pas le paquet Debian 12.
 
 `AF_NETLINK` est autorisé uniquement dans cette unité de prétest : Bubblewrap s’en sert pour initialiser la boucle locale dans son nouvel espace réseau. Avec `AF_UNIX` seul (configuration actuelle du worker), le prétest échoue sur `NETLINK_ROUTE` dans notre environnement WSL. La commande ne modifie pas l’unité existante et n’autorise ni `AF_INET` ni `AF_INET6`.
 
-Pour un pilote réservé à des utilisateurs de confiance, Bubblewrap partage toujours le noyau de l’hôte. Avant d’activer le Python libre : prévoir un compte de calcul distinct, un runtime en lecture seule et limité aux dépendances requises, aucun montage de données privées, des limites par tâche et un transfert borné des seuls exports autorisés. Les exports, notamment FCStd, restent non fiables et ne doivent pas être rouverts par le service de confiance. Pour des utilisateurs non fiables ou un VPS sensible, préférer une VM dédiée. Dans les deux cas, le worker de confiance conserve les scripts, les versions et les liens de téléchargement ; LibreChat ne change pas.
+#### Scripts Python isolés (activés par défaut sur Debian 12)
+
+L’installateur Docker active le calcul Python isolé par défaut. Sur une instance réservée à des utilisateurs de confiance, installer `bubblewrap` (`sudo apt install bubblewrap`) puis, depuis le clone du plugin :
+
+```sh
+FREECAD_PYTHON=/usr/bin/python3 \
+FREECAD_PYTHONPATH=/usr/lib/freecad-python3/lib \
+FREECAD_SHARE_MINUTES=10 \
+  sh deploy/docker/install-worker.sh "$HOME/librechat"
+```
+
+L’installateur vérifie Bubblewrap, les exports et la terminaison sur délai, puis teste la génération via le socket privé du service. Il recrée uniquement le conteneur API pour recharger le plugin. Ajouter `build_freecad_python`, `get_cad_script` et, si activé, `share_model` dans l’Agent Builder. `build_freecad_python` reçoit jusqu’à 5 000 octets de Python UTF-8. Le script doit assigner une `Part.Shape` solide à `result`, en millimètres, par exemple :
+
+```python
+import Part
+
+result = Part.makeBox(100, 100, 120)
+```
+
+La source exacte est conservée ; `get_cad_script` renvoie `language: python`. Une nouvelle soumission avec `parent_model_id` crée une révision distincte. `share_model` peut fournir STL, STEP, FCStd et le script à la demande. Le FCStd de ce mode contient la géométrie finale ; modifier la source pour régénérer la pièce.
+
+Chaque tâche tourne sous une identité systemd dynamique, dans Bubblewrap, avec un runtime en lecture seule, un `/tmp` de 32 Mio, sans montage des modèles ni des sockets hôte. Limites du service : 1 Gio de RAM, 32 tâches, un cœur CPU et 20 s de génération ; systemd impose aussi une échéance indépendante. Le worker n’accepte que trois flux de taille contrôlée (16 Mio cumulés) et ne rouvre pas ces fichiers. **Le contenu des exports reste non fiable**, notamment FCStd : ne pas ouvrir des fichiers issus de sources non fiables. Bubblewrap partage le noyau de l’hôte et ce pilote ne fournit pas d’isolation entre les utilisateurs LibreChat au niveau de la bibliothèque de modèles. Pour des utilisateurs non fiables ou un VPS sensible, préférer une VM dédiée.
+
+Pour une instance qui ne doit pas accepter les scripts Python ou un hôte sans Bubblewrap compatible, relancer l’installateur avec `FREECAD_ENABLE_PYTHON_SANDBOX=0`. L’outil est alors masqué et son service désactivé ; les créations paramétriques et le langage restreint restent disponibles. Si un prétest échoue, l’installateur s’arrête : aucun repli vers une exécution Python sans sandbox.
 
 #### Partager et renouveler les liens (Docker, optionnel)
 
