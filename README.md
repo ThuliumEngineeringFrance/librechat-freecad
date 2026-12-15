@@ -14,7 +14,7 @@ Après publication de l’installateur dans le dépôt, remplacer `PROPRIETAIRE`
 
 Depuis un clone du plugin, `sh deploy/native/install-plugin.sh /chemin/vers/LibreChat` installe le même paquet. L’installateur utilise `./plugin` par défaut. Si LibreChat utilise un `DEPLOYMENT_PLUGINS_DIR` personnalisé, transmettre la même variable à la commande. Le script ne modifie ni `librechat.yaml`, ni le proxy et n’installe pas FreeCAD.
 
-Redémarrer LibreChat avec la méthode habituelle. Dans l’Agent Builder, ajouter `freecad3d` → `get_demo_downloads` et la Skill `freecad-3d`, puis demander : « Donne-moi le lien de téléchargement de la boîte FreeCAD de démonstration. » Le lien dans le chat ouvre une page sur le même site avec les boutons **STL**, **STEP** et **FCStd**. La page et les trois fichiers sont publics : ne jamais mettre de fichiers privés dans `client/dist/librechat-freecad-demo/`. Relancer l’installateur après une mise à jour ou une recompilation qui efface `client/dist`.
+Redémarrer LibreChat avec la méthode habituelle. Dans l’Agent Builder, ajouter `freecad3d` → `get_demo_downloads` et la Skill `freecad-3d`, puis demander : « Donne-moi les trois liens directs de téléchargement de la boîte FreeCAD de démonstration. » L’agent affiche un lien **STL**, un lien **STEP** et un lien **FCStd** dans la réponse. Si le navigateur ouvre un fichier au lieu de le télécharger, demander la page de secours (champ `download_page`), dont les liens forcent le téléchargement côté navigateur. Ces fichiers publics ne sont pas des pièces jointes natives ; ne jamais mettre de fichiers privés dans `client/dist/librechat-freecad-demo/`. Relancer l’installateur après une mise à jour ou une recompilation qui efface `client/dist`.
 
 Le serveur MCP utilise `stdio`, sans port ni URL à renseigner. Les fichiers sont servis par le serveur statique déjà intégré à LibreChat, pas par `127.0.0.1` côté navigateur. Ce mode ne dépend pas des MCP Apps : sur `v0.8.9`, leur iframe n’autorise pas les téléchargements directs et l’activation de leur sandbox demande une origine distincte.
 
@@ -149,6 +149,6 @@ python -m playwright install chromium --only-shell
 python tests/check_browser_downloads.py
 ```
 
-Le test ouvre le lien relatif depuis une page qui imite le lien du chat, puis télécharge les trois fichiers et compare leurs octets aux exports du dépôt. Il couvre un site à la racine et un site sous `/chat/`. Pour valider l’intégration complète, répéter le parcours depuis une vraie conversation LibreChat après installation et redémarrage.
+Le test vérifie les trois liens directs (sans attribut `download`, comme les liens Markdown du chat), puis la page de secours. Il compare les octets reçus aux exports du dépôt, à la racine d’un site et sous `/chat/`. Il utilise un serveur statique de test : pour confirmer le comportement avec les en-têtes HTTP de ton déploiement, répéter le parcours depuis une vraie conversation LibreChat après installation et redémarrage.
 
 Voir la [spécification](Specification-plugin-LibreChat-FreeCAD.md) pour le MVP complet.

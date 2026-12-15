@@ -27,9 +27,18 @@ def prepare_site(root: Path, base: str) -> None:
     # Mirror the base tag and relative Markdown anchor used by LibreChat, not its UI.
     (chat / "test.html").write_text(
         f'<!doctype html><meta charset="utf-8"><base href="{base}">'
-        f'<a href="{PAGE}" target="_blank">Téléchargements FreeCAD</a>',
+        f'<a href="{PAGE}" target="_blank">Téléchargements FreeCAD</a>'
+        + "".join(
+            f'<a href="{Path(PAGE).parent.as_posix()}/{filename}" target="_blank">Lien direct {label}</a>'
+            for label, filename in FILES.items()
+        ),
         encoding="utf-8",
     )
+
+
+def check_download(download, filename: str) -> None:
+    assert download.suggested_filename == filename
+    assert download.path().read_bytes() == (NATIVE / "demo" / filename).read_bytes()
 
 
 def main() -> None:
@@ -49,6 +58,10 @@ def main() -> None:
                         for base in bases:
                             chat = browser.new_page(accept_downloads=True)
                             chat.goto(f"{origin}{base}c/test.html")
+                            for label, filename in FILES.items():
+                                with chat.expect_download(timeout=10_000) as event:
+                                    chat.get_by_role("link", name=f"Lien direct {label}").click()
+                                check_download(event.value, filename)
                             with chat.expect_popup() as popup:
                                 chat.get_by_role("link", name="Téléchargements FreeCAD").click()
                             page = popup.value
@@ -56,9 +69,7 @@ def main() -> None:
                             for label, filename in FILES.items():
                                 with page.expect_download() as event:
                                     page.get_by_role("link", name=f"Télécharger le {label}").click()
-                                download = event.value
-                                assert download.suggested_filename == filename
-                                assert download.path().read_bytes() == (NATIVE / "demo" / filename).read_bytes()
+                                check_download(event.value, filename)
                             chat.context.close()
                     finally:
                         browser.close()

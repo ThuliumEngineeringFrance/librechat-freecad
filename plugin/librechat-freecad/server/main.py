@@ -8,6 +8,9 @@ from mcp.server.fastmcp import FastMCP
 from demo_files import BOX_DOWNLOADS, downloadable, downloads
 
 
+STATIC_PATH = "librechat-freecad-demo"
+
+
 mcp = FastMCP("freecad3d")
 
 
@@ -17,15 +20,20 @@ def get_demo_downloads() -> dict:
     static_dir = os.environ.get("FREECAD_DEMO_STATIC_DIR")
     if static_dir:
         site_dir = Path(static_dir)
-        filenames = ["downloads.html", *(filename for filename, _ in BOX_DOWNLOADS.values())]
-        if not all(downloadable(site_dir / name) for name in filenames):
+        if not all(downloadable(site_dir / filename) for filename, _ in BOX_DOWNLOADS.values()):
             return {"status": "unavailable", "message": "Les fichiers de démonstration ne sont pas installés."}
-        return {
+        result = {
             "status": "ready",
             "summary": "Boîte de démonstration de 20 × 15 × 10 mm",
-            "download_page": "librechat-freecad-demo/downloads.html",
+            "downloads": {
+                format_name: {"filename": filename, "url": f"{STATIC_PATH}/{filename}"}
+                for format_name, (filename, _) in BOX_DOWNLOADS.items()
+            },
             "available_formats": ["STL", "STEP", "FCStd"],
         }
+        if downloadable(site_dir / "downloads.html"):
+            result["download_page"] = f"{STATIC_PATH}/downloads.html"
+        return result
     data_dir = os.environ.get("FREECAD_PLUGIN_DATA")
     if not data_dir:
         return {"status": "unavailable", "message": "FREECAD_PLUGIN_DATA n’est pas configuré."}

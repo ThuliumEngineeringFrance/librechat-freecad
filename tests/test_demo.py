@@ -63,7 +63,7 @@ class DemoTest(unittest.TestCase):
         asyncio.run(asyncio.wait_for(call(), timeout=30))
 
 
-    def test_mcp_stdio_static_download_page(self):
+    def test_mcp_stdio_static_downloads(self):
         async def call():
             params = StdioServerParameters(
                 command=sys.executable,
@@ -75,23 +75,29 @@ class DemoTest(unittest.TestCase):
                     await session.initialize()
                     self.create_fixture()
                     result = await session.call_tool("get_demo_downloads", {})
-                    self.assertEqual(json.loads(result.content[0].text)["status"], "unavailable")
-                    native = SERVER_DIR.parents[2] / "deploy" / "native"
-                    html = (native / "downloads.html").read_text(encoding="utf-8")
-                    (self.data / "downloads.html").write_text(html, encoding="utf-8")
-                    result = await session.call_tool("get_demo_downloads", {})
                     self.assertFalse(result.isError)
-                    self.assertEqual(json.loads(result.content[0].text), {
+                    expected = {
                         "status": "ready",
                         "summary": "Boîte de démonstration de 20 × 15 × 10 mm",
-                        "download_page": "librechat-freecad-demo/downloads.html",
+                        "downloads": {
+                            "stl": {"filename": "demo-box.stl", "url": "librechat-freecad-demo/demo-box.stl"},
+                            "step": {"filename": "demo-box.step", "url": "librechat-freecad-demo/demo-box.step"},
+                            "fcstd": {"filename": "demo-box.FCStd", "url": "librechat-freecad-demo/demo-box.FCStd"},
+                        },
                         "available_formats": ["STL", "STEP", "FCStd"],
+                    }
+                    self.assertEqual(json.loads(result.content[0].text), expected)
+                    (self.data / "downloads.html").write_text("<!doctype html>", encoding="utf-8")
+                    result = await session.call_tool("get_demo_downloads", {})
+                    self.assertEqual(json.loads(result.content[0].text), {
+                        **expected, "download_page": "librechat-freecad-demo/downloads.html",
                     })
                     (self.data / "demo-box.stl").unlink()
                     result = await session.call_tool("get_demo_downloads", {})
                     payload = json.loads(result.content[0].text)
                     self.assertEqual(payload["status"], "unavailable")
                     self.assertNotIn("download_page", payload)
+                    self.assertNotIn("downloads", payload)
 
         asyncio.run(asyncio.wait_for(call(), timeout=30))
 
