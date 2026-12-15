@@ -67,7 +67,13 @@ class WorkerSocketTest(unittest.TestCase):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     tools = await session.list_tools()
-                    expected_tools = {"get_demo_downloads", "generate_model", "build_cad_script", "get_cad_script"}
+                    expected_tools = {"get_demo_downloads", "generate_model", "build_cad_script",
+                                      "get_cad_script", "view_model_3d"}
+                    viewer = next(tool for tool in tools.tools if tool.name == "view_model_3d")
+                    uri = viewer.meta["ui"]["resourceUri"]
+                    resource = (await session.read_resource(uri)).contents[0]
+                    self.assertEqual(resource.mimeType, "text/html;profile=mcp-app")
+                    self.assertIn("ui/initialize", resource.text)
                     if sharing:
                         expected_tools.add("share_model")
                     self.assertEqual({tool.name for tool in tools.tools}, expected_tools)
@@ -84,6 +90,11 @@ class WorkerSocketTest(unittest.TestCase):
                     self.assertNotIn(str(store), str(result))
                     self.assertEqual({file.name for file in (store / result["model_id"]).iterdir()},
                                      set(FORMATS.values()))
+                    view = await session.call_tool("view_model_3d", {"model_id": result["model_id"]})
+                    self.assertFalse(view.isError, view)
+                    self.assertIn("stl_base64", view.meta)
+                    self.assertNotIn("stl_base64", view.content[0].text)
+                    self.assertNotIn("stl_base64", view.structuredContent)
                     if sharing:
                         self.assertEqual(list(public.iterdir()), [])
                         args = {"model_id": result["model_id"]}

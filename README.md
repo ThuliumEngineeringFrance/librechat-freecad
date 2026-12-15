@@ -247,6 +247,35 @@ Chaque tâche tourne sous une identité systemd dynamique, dans Bubblewrap, avec
 
 Pour une instance qui ne doit pas accepter les scripts Python ou un hôte sans Bubblewrap compatible, relancer l’installateur avec `FREECAD_ENABLE_PYTHON_SANDBOX=0`. L’outil est alors masqué et son service désactivé ; les créations paramétriques et le langage restreint restent disponibles. Si un prétest échoue, l’installateur s’arrête : aucun repli vers une exécution Python sans sandbox.
 
+#### Ouvrir le visualiseur 3D dans LibreChat
+
+Dans [LibreChat v0.8.9](https://github.com/danny-avila/LibreChat/blob/v0.8.9/docs/mcp-apps.md), les MCP Apps sont désactivées par défaut. Dans `librechat.yaml`, ajouter `apps: true` à la section racine `mcpSettings` (sans dupliquer la section) :
+
+```yaml
+mcpSettings:
+  apps: true
+mcpAppSandbox:
+  url: https://mcp-sandbox.example.com/api/mcp/sandbox
+```
+
+L’activation concerne tous les serveurs MCP. Remplacer les domaines d’exemple : exposer la route LibreChat `/api/mcp/sandbox` sur une origine distincte du chat (DNS, TLS et proxy inverse), puis autoriser l’origine du chat dans l’environnement du serveur qui sert cette route :
+
+```dotenv
+MCP_SANDBOX_FRAME_ANCESTORS=https://chat.example.com
+```
+
+Sans origine distincte valide, la vue ne se charge pas. Redémarrer LibreChat et recharger la page. Avec `FREECAD_WORKER_SOCKET` configuré, actualiser les outils MCP et ajouter `view_model_3d` à l’agent. Demander « Montre cette pièce en 3D interactive » avec le `model_id` d’une pièce existante. Dans un client compatible MCP Apps, ouvrir le résultat de l’outil, faire glisser la pièce pour la tourner et utiliser la molette pour zoomer.
+
+Le client doit charger `ui://freecad3d/model-viewer.html` et transmettre `_meta.stl_base64` à l’application. Le STL (512 Kio maximum) est envoyé au client sans reconstruction ni lien public. Si seul le texte apparaît, vérifier la prise en charge de MCP Apps et la transmission de `_meta` dans la version de LibreChat déployée. Un aperçu PNG partagé reste une option sur demande.
+
+#### Vérifier la forme d’un modèle avec un aperçu PNG
+
+Avec le calcul isolé activé (`FREECAD_PYTHON_SANDBOX=1` côté MCP et sandbox du worker disponible), `generate_model`, `build_cad_script` et `build_freecad_python` joignent automatiquement un PNG isométrique au résultat MCP après chaque création ou révision réussie. LibreChat reçoit l’image directement, sans lien public, sans MCP Apps et sans modification du proxy. Si le rendu échoue, le modèle reste disponible et `preview_error` indique le problème. En mode sans sandbox, la génération reste textuelle.
+
+Pour demander d’autres vues par lien, avec le worker isolé **et** le partage temporaire activés, ajouter `preview_model` à l’agent et demander par exemple « Montre-moi ce modèle de dessus et en isométrique ». Donner le `model_id` si la pièce n’est pas identifiable dans la conversation. Une demande par vue : `isometric` (par défaut), `top` (+Z), `bottom` (−Z), `front` (−Y), `back` (+Y), `left` (−X), `right` (+X).
+
+Le plugin rend le STL enregistré en PNG de 640 × 640 dans le bac à sable, sans GPU, interface graphique ni réexécution du script CAO. Les maillages trop complexes peuvent être refusés. Seule l’image est publiée via un lien temporaire ; les mêmes règles de partage que pour les exports s’appliquent. La Skill demande d’insérer l’image dans le message avec la syntaxe Markdown `![Aperçu](URL)`, puis d’afficher un lien de secours. L’affichage intégré dépend du rendu Markdown et des règles d’images de LibreChat ; le plugin ne change pas ces réglages. Il s’agit d’un contrôle visuel, sans mesure ni certification des cotes.
+
 #### Partager et renouveler les liens (Docker, optionnel)
 
 Sur une instance de confiance uniquement, relancer l’installateur avec `FREECAD_SHARE_MINUTES` (de 1 à 60). Par exemple avec le FreeCAD empaqueté pour Debian 12 :
@@ -295,6 +324,7 @@ Ces tests vérifient les liens de la démo via MCP `stdio` et HTTP, la validatio
 python -m pip install playwright
 python -m playwright install chromium --only-shell
 python tests/check_browser_downloads.py
+python tests/check_browser_viewer.py  # hôte MCP Apps simulé
 ```
 
 Le test vérifie les trois liens directs (sans attribut `download`, comme les liens Markdown du chat), puis la page de secours. Il compare les octets reçus aux exports du dépôt, à la racine d’un site et sous `/chat/`. Il utilise un serveur statique de test : pour confirmer le comportement avec les en-têtes HTTP de ton déploiement, répéter le parcours depuis une vraie conversation LibreChat après installation et redémarrage.

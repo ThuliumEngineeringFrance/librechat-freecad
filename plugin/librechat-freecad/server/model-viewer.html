@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visualiseur FreeCAD</title>
+<style>
+  body { margin: 8px; font: 14px system-ui; color: var(--color-text-primary, #172336); }
+  canvas { display: block; width: 100%; height: min(360px, 72vw); background: #eef3f8; touch-action: none; }
+  nav { display: flex; gap: .4em; flex-wrap: wrap; margin: .5em 0; }
+  p { margin: .5em 0; }
+</style>
+<p id="status" role="status">En attente du maillage FreeCAD…</p>
+<canvas id="view" aria-label="Vue 3D interactive du modèle FreeCAD" tabindex="0"></canvas>
+<nav aria-label="Commandes du visualiseur">
+  <button id="iso">Isométrique</button><button id="front">Face</button><button id="top">Dessus</button>
+  <button id="in" aria-label="Zoom avant">+</button><button id="out" aria-label="Zoom arrière">−</button>
+</nav>
+<p>Glisser ou utiliser les flèches pour tourner. Molette ou boutons pour zoomer.</p>
+<script>
+'use strict';
+const canvas = document.querySelector('#view'), ctx = canvas.getContext('2d');
+const status = document.querySelector('#status');
+const send = message => parent.postMessage({jsonrpc:'2.0', ...message}, '*');
+const limit = 512 * 1024;
+let yaw = Math.PI/4, pitch = 0.55, zoom = 1, triangles = [], drag = null, frame = 0, connected = false;
+
+function decodeSTL(encoded) {
+  if (typeof encoded !== 'string' || encoded.length > 4 * Math.ceil(limit / 3)) throw Error('Maillage absent ou trop grand.');
+  const raw = atob(encoded);
+  if (raw.length > limit) throw Error('Maillage trop grand.');
+  const bytes = Uint8Array.from(raw, c => c.charCodeAt(0));
+  const data = new DataView(bytes.buffer);
+  let coordinates = [];
+  if (bytes.length >= 84 && 84 + 50 * data.getUint32(80, true) === bytes.length) {
+    const count = data.getUint32(80, true);
+    for (let i = 0; i < count; ++i) {
+      for (let j = 0; j < 9; ++j) coordinates.push(data.getFloat32(96 + 50*i + 4*j, true));
+    }
+  } else {
+    const text = new TextDecoder('ascii').decode(bytes);
+    if (!/^\s*solid\b/i.test(text)) throw Error('Format STL non reconnu.');
+    const number = '([-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?)';
+    const vertex = new RegExp('^\\s*vertex\\s+' + [number,number,number].join('\\s+') + '\\s*$', 'gim');
+    for (const match of text.matchAll(vertex)) coordinates.push(...match.slice(1).map(Number));
+  }
+  if (!coordinates.length || coordinates.length % 9 || coordinates.length > 95_000 ||
+      !coordinates.every(Number.isFinite)) throw Error('Triangles STL invalides.');
+  const low = [Infinity,Infinity,Infinity], high = [-Infinity,-Infinity,-Infinity];
+  coordinates.forEach((v,i) => { const k=i%3; low[k]=Math.min(low[k],v); high[k]=Math.max(high[k],v); });
+  const scale = Math.max(...high.map((v,i) => v-low[i]));
+  if (!(scale > 0) || !Number.isFinite(scale)) throw Error('Dimensions STL invalides.');
+  coordinates = coordinates.map((v,i) => (v-low[i%3])/scale - (high[i%3]-low[i%3])/scale/2);
+  return Array.from({length: coordinates.length/9}, (_,i) => coordinates.slice(i*9,i*9+9));
+}
+
+function draw() {
+  frame = 0;
+  const w = Math.min(canvas.clientWidth, 1200), h = canvas.clientHeight;
+  if (!w || !h) return;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width=w; canvas.height=h; }
+  ctx.clearRect(0,0,w,h);
+  const c=Math.cos(yaw), s=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
+  const scale = Math.min(w,h)*0.75*zoom;
+  function project(x,y,z) {
+    const depth = x*s-y*c;
+    return [w/2+scale*(x*c+y*s), h/2-scale*(z*cp-depth*sp), depth*cp+z*sp];
+  }
+  const faces = triangles.map(t => {
+    const a=project(...t.slice(0,3)), b=project(...t.slice(3,6)), c=project(...t.slice(6,9));
+    const u=b.map((v,i)=>v-a[i]), v=c.map((n,i)=>n-a[i]);
+    const nx=u[1]*v[2]-u[2]*v[1], ny=u[2]*v[0]-u[0]*v[2], nz=u[0]*v[1]-u[1]*v[0];
+    const shade=0.53+0.47*Math.abs(nx*0.3+ny*0.35+nz*0.887)/(Math.hypot(nx,ny,nz)||1);
+    return {a,b,c,depth:a[2]+b[2]+c[2],shade};
+  }).sort((a,b)=>a.depth-b.depth);
+  for (const {a,b,c,shade} of faces) {
+    ctx.beginPath(); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]); ctx.lineTo(c[0],c[1]); ctx.closePath();
+    ctx.fillStyle=`rgb(${[101,163,221].map(v=>Math.round(v*shade)).join(',')})`;
+    ctx.fill();
+    ctx.strokeStyle=ctx.fillStyle; ctx.lineWidth=0.65; ctx.stroke();
+  }
+}
+function refresh() { if (!frame) frame=requestAnimationFrame(draw); }
+function setView(y,p) { yaw=y; pitch=p; zoom=1; refresh(); }
+function magnify(f) { zoom=Math.max(0.25,Math.min(8,zoom*f)); refresh(); }
+document.querySelector('#iso').onclick=()=>setView(Math.PI/4,0.55);
+document.querySelector('#front').onclick=()=>setView(0,0);
+document.querySelector('#top').onclick=()=>setView(0,Math.PI/2);
+document.querySelector('#in').onclick=()=>magnify(1.2);
+document.querySelector('#out').onclick=()=>magnify(1/1.2);
+canvas.addEventListener('pointerdown',e=>{ drag=[e.clientX,e.clientY]; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove',e=>{
+  if (!drag) return;
+  yaw+=(e.clientX-drag[0])*0.012;
+  pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,pitch+(e.clientY-drag[1])*0.012));
+  drag=[e.clientX,e.clientY]; refresh();
+});
+for (const type of ['pointerup','pointercancel','lostpointercapture']) canvas.addEventListener(type,()=>{drag=null;});
+canvas.addEventListener('wheel',e=>{e.preventDefault(); magnify(e.deltaY<0?1.12:1/1.12);},{passive:false});
+canvas.addEventListener('keydown',e=>{
+  const offsets={ArrowLeft:[-.12,0],ArrowRight:[.12,0],ArrowUp:[0,-.12],ArrowDown:[0,.12]};
+  if (!Object.hasOwn(offsets,e.key)) return;
+  e.preventDefault(); const [dy,dp]=offsets[e.key]; yaw+=dy;
+  pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,pitch+dp)); refresh();
+});
+const resize = new ResizeObserver(()=>{
+  refresh();
+  if (connected) send({method:'ui/notifications/size-changed',params:{height:document.body.scrollHeight+16}});
+});
+resize.observe(document.body);
+window.addEventListener('message',({source,data})=>{
+  if (source!==parent || data?.jsonrpc!=='2.0') return;
+  if (!connected && data.id===1 && !data.method) {
+    if (!data.result) {status.textContent='Le client n’a pas initialisé le visualiseur MCP.'; return;}
+    connected=true; send({method:'ui/notifications/initialized'});
+    send({method:'ui/notifications/size-changed',params:{height:document.body.scrollHeight+16}});
+  } else if (connected && data.method==='ui/notifications/tool-result') {
+    try {
+      const result=data.params;
+      if (result?.isError) throw Error('Le modèle n’a pas pu être chargé.');
+      triangles=decodeSTL(result?._meta?.stl_base64);
+      status.textContent=`${triangles.length.toLocaleString('fr-FR')} triangles · contrôle visuel`;
+      refresh();
+    } catch (error) {status.textContent=error.message; triangles=[]; refresh();}
+  } else if (data.method==='ui/resource-teardown' && data.id!=null) {
+    resize.disconnect(); cancelAnimationFrame(frame); send({id:data.id,result:{}});
+  } else if (data.method==='ping' && data.id!=null) send({id:data.id,result:{}});
+});
+send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',
+  appInfo:{name:'Visualiseur FreeCAD',version:'0.1.0'},appCapabilities:{availableDisplayModes:['inline']}}});
+</script>
+</html>

@@ -258,7 +258,8 @@ sudo install -m 0644 "$scratch/$unit.service" "$scratch/$unit.socket" /etc/syste
 if [ "$sandbox_enabled" -eq 1 ]; then
     sudo install -d -m 0755 "$sandbox_code/worker"
     sudo install -m 0644 "$repo/worker/sandbox_probe.py" \
-        "$repo/worker/sandbox_runner.py" "$repo/worker/sandbox_service.py" "$sandbox_code/worker/"
+        "$repo/worker/sandbox_runner.py" "$repo/worker/sandbox_service.py" \
+        "$repo/worker/preview_renderer.py" "$sandbox_code/worker/"
     sudo install -m 0644 "$scratch/$sandbox_unit.socket" "$scratch/$sandbox_unit@.service" /etc/systemd/system/
 fi
 sudo systemctl daemon-reload
@@ -295,7 +296,9 @@ if systemctl is-active --quiet "$unit.service"; then sudo systemctl restart "$un
 [ -S "$socket" ] || fail "Le socket systemd n’a pas été créé : $socket"
 
 # Replace files inside the mounted plugin directory, preserving the local manifest mode.
-install -m 0644 "$repo/plugin/librechat-freecad/server/main.py" "$repo/plugin/librechat-freecad/server/worker_client.py" "$plugin/server/"
+install -m 0644 "$repo/plugin/librechat-freecad/server/main.py" \
+    "$repo/plugin/librechat-freecad/server/worker_client.py" \
+    "$repo/plugin/librechat-freecad/server/model-viewer.html" "$plugin/server/"
 install -m 0644 "$repo/plugin/librechat-freecad/skills/freecad-3d/SKILL.md" "$plugin/skills/freecad-3d/SKILL.md"
 manifest_tmp=$(mktemp "$plugin/.mcp.XXXXXX")
 cat "$scratch/mcp.json" > "$manifest_tmp"

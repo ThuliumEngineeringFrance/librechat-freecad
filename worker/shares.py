@@ -50,6 +50,10 @@ def publish(store, root, ttl_minutes, model_id, *, clock=time):
     if source.is_file() and not source.is_symlink():
         files["python"] = SOURCE_NAME
 
+    return publish_files(root, ttl_minutes, model_id, {fmt: model / name for fmt, name in files.items()}, clock=clock)
+
+
+def publish_files(root, ttl_minutes, model_id, files, *, clock=time):
     prune(root, now=clock())
     if sum(TOKEN.fullmatch(p.name) is not None for p in root.iterdir()) >= MAX_SHARES:
         return {"status": "unavailable", "message": "Trop de partages actifs. Réessayer après expiration."}
@@ -59,9 +63,9 @@ def publish(store, root, ttl_minutes, model_id, *, clock=time):
         # The outer staging directory remains 0700 until the bundle is renamed into place.
         staging = Path(tmp) / "bundle"
         staging.mkdir()
-        for name in files.values():
-            target = staging / name
-            shutil.copyfile(model / name, target)
+        for source in files.values():
+            target = staging / source.name
+            shutil.copyfile(source, target)
             target.chmod(0o644)
         staging.chmod(0o755)
         expires = int(clock()) + ttl_minutes * 60
@@ -73,8 +77,8 @@ def publish(store, root, ttl_minutes, model_id, *, clock=time):
         "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
         "expires_in_minutes": ttl_minutes,
         "downloads": {
-            fmt: {"filename": name, "url": f"{URL_PREFIX}/{token}/{name}"}
-            for fmt, name in files.items()
+            fmt: {"filename": source.name, "url": f"{URL_PREFIX}/{token}/{source.name}"}
+            for fmt, source in files.items()
         },
     }
 

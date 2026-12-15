@@ -1,5 +1,6 @@
 """Minimal stdio MCP server; no FreeCAD dependency on the LibreChat host."""
 
+import json
 import os
 from pathlib import Path
 from typing import Literal
@@ -7,11 +8,13 @@ from typing import Literal
 from pydantic import StrictFloat, StrictInt
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, ImageContent, TextContent
 
 from demo_files import BOX_DOWNLOADS, downloadable, downloads
 
 
 STATIC_PATH = "librechat-freecad-demo"
+VIEWER_URI = "ui://freecad3d/model-viewer.html"
 
 
 mcp = FastMCP("freecad3d")
@@ -47,6 +50,38 @@ worker_socket = os.getenv("FREECAD_WORKER_SOCKET")
 if worker_socket:
     from worker_client import submit_model
 
+    async def build_with_preview(payload: dict) -> CallToolResult:
+        result = await submit_model(worker_socket, payload)
+        images = []
+        if result.get("status") == "generated" and os.getenv("FREECAD_PYTHON_SANDBOX") == "1":
+            # Separate request: a rendering timeout must not lose the saved model ID.
+            preview = await submit_model(worker_socket, {
+                "operation": "inline_preview", "model_id": result["model_id"],
+            }, reply_limit=3 * 1024 * 1024)  # 2 MiB PNG plus base64 and JSON
+            if preview.get("status") == "ready" and preview.get("png_base64"):
+                images.append(ImageContent(type="image", mimeType="image/png", data=preview["png_base64"]))
+            else:
+                result["preview_error"] = preview.get("message", "Aperçu indisponible.")
+        text = TextContent(type="text", text=json.dumps(result, ensure_ascii=False))
+        return CallToolResult(content=[text, *images], structuredContent=result)
+
+    @mcp.resource(VIEWER_URI, mime_type="text/html;profile=mcp-app")
+    def model_viewer() -> str:
+        return Path(__file__).with_name("model-viewer.html").read_text(encoding="utf-8")
+
+    @mcp.tool(meta={"ui": {"resourceUri": VIEWER_URI, "visibility": ["model"]}})
+    async def view_model_3d(model_id: str) -> CallToolResult:
+        """Open an interactive 3D view of a stored STL in the chat. Does not rebuild or publish it."""
+        result = await submit_model(worker_socket, {"operation": "view_mesh", "model_id": model_id},
+                                    reply_limit=704 * 1024)
+        mesh = result.get("stl_base64")
+        if result.get("status") != "ready" or not isinstance(mesh, str):
+            return CallToolResult(isError=True, content=[TextContent(
+                type="text", text=result.get("message", "Le maillage 3D n’est pas disponible."))])
+        return CallToolResult(content=[TextContent(type="text", text=(
+            f"Vue 3D prête pour {model_id}. Ouvrir l’application dans le résultat de l’outil."
+        ))], structuredContent={"model_id": model_id}, _meta={"stl_base64": mesh})
+
     if os.getenv("FREECAD_TEMPORARY_SHARES") == "1":
         @mcp.tool()
         async def share_model(model_id: str) -> dict:
@@ -58,7 +93,7 @@ if worker_socket:
             return await submit_model(worker_socket, model_id)
 
     @mcp.tool()
-    async def build_cad_script(source: str, parent_model_id: str | None = None) -> dict:
+    async def build_cad_script(source: str, parent_model_id: str | None = None) -> CallToolResult:
         """Build from 3,000 bytes of restricted Python syntax, not arbitrary Python.
 
         In mm, write one unique name = operation(...) per line; last name must be result.
@@ -68,12 +103,25 @@ if worker_socket:
         Use literal numbers, no imports, expressions, attributes, loops or other functions.
         For a revision, read the old source then send the entire new source and parent_model_id.
         """
-        return await submit_model(worker_socket, {"operation": "build_script", "source": source,
-                                                 "parent_model_id": parent_model_id})
+        return await build_with_preview({"operation": "build_script", "source": source,
+                                         "parent_model_id": parent_model_id})
 
     if os.getenv("FREECAD_PYTHON_SANDBOX") == "1":
+        if os.getenv("FREECAD_TEMPORARY_SHARES") == "1":
+            @mcp.tool()
+            async def preview_model(
+                model_id: str,
+                view: Literal["isometric", "top", "bottom", "front", "back", "left", "right"] = "isometric",
+            ) -> dict:
+                """Render the requested view of a stored model as a PNG, without rebuilding it.
+
+                Call only on an explicit preview request: anyone with the temporary link can see the image.
+                Top looks from +Z, front from -Y, right from +X; the other views are their opposites.
+                """
+                return await submit_model(worker_socket, {"operation": "preview_model", "model_id": model_id,
+                                                         "view": view})
         @mcp.tool()
-        async def build_freecad_python(source: str, parent_model_id: str | None = None) -> dict:
+        async def build_freecad_python(source: str, parent_model_id: str | None = None) -> CallToolResult:
             """Build a headless FreeCAD Python script in an isolated worker (5,000 UTF-8 bytes).
 
             Import FreeCAD and Part, and assign a valid Part.Shape containing solids to result.
@@ -81,8 +129,8 @@ if worker_socket:
             Exports remain private; use share_model only when explicitly requested.
             For an update, read the previous source and submit the entire revision.
             """
-            return await submit_model(worker_socket, {"operation": "build_python", "source": source,
-                                                     "parent_model_id": parent_model_id})
+            return await build_with_preview({"operation": "build_python", "source": source,
+                                             "parent_model_id": parent_model_id})
 
     @mcp.tool()
     async def get_cad_script(model_id: str) -> dict:
@@ -94,14 +142,14 @@ if worker_socket:
         shape: Literal["box", "cylinder", "plate_with_holes"],
         units: Literal["mm", "cm", "in"],
         parameters: dict[str, StrictFloat | StrictInt],
-    ) -> dict:
+    ) -> CallToolResult:
         """Generate private CAD exports. Ask for missing dimensions. Use share_model separately for downloads.
 
         box: length, width, height. cylinder: diameter, height.
         plate_with_holes: length, width, thickness, hole_diameter, edge_offset_x, edge_offset_y.
         Pass only the parameters for the selected shape and use one unit for all dimensions.
         """
-        return await submit_model(worker_socket, {"shape": shape, "units": units, "parameters": parameters})
+        return await build_with_preview({"shape": shape, "units": units, "parameters": parameters})
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import unittest
 
 from worker.sandbox_runner import HEADER, MAX_EXPORT_BYTES, NAMES
-from worker.sandbox_service import build, unpack_exports
+from worker.preview_renderer import PNG, VIEWS, render
+from worker.sandbox_service import PREVIEW_PREFIX, build, render_preview, unpack_exports
 from worker.socket_service import dispatch
 
 
@@ -25,6 +26,13 @@ class ExportProtocolTest(unittest.TestCase):
             with self.subTest(frame=frame), self.assertRaises(ValueError):
                 list(unpack_exports(frame))
 
+    def test_projection_changes_with_view(self):
+        points = [(0, 0, 0), (1, 0, 0), (1, 2, 1), (0, 1, 2)]
+        facets = [(0, 1, 2), (0, 2, 3)]
+        images = [render(points, facets, view) for view in VIEWS]
+        self.assertTrue(all(image.startswith(PNG) for image in images))
+        self.assertGreater(len(set(images)), 1)
+
     def test_python_requires_opt_in(self):
         request = {"operation": "build_python", "source": SOURCE, "parent_model_id": None}
         self.assertEqual(dispatch(json.dumps(request), SimpleNamespace(sandbox=None, build=None))["status"],
@@ -33,6 +41,37 @@ class ExportProtocolTest(unittest.TestCase):
 
 @unittest.skipUnless(hasattr(socketserver, "UnixStreamServer"), "Nécessite un socket Unix")
 class SandboxStorageTest(unittest.TestCase):
+    def test_preview_publishes_only_png(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            model_id = "model-" + "a" * 32
+            model = root / model_id
+            model.mkdir()
+            (model / "model.stl").write_bytes(b"test mesh")
+            shares = root / "shares"
+            shares.mkdir()
+            received = []
+
+            class Receiver(socketserver.BaseRequestHandler):
+                def handle(self):
+                    with self.request.makefile("rb") as stream:
+                        received.append(stream.read())
+                    self.request.sendall(PNG + b"test image")
+
+            with socketserver.UnixStreamServer(str(root / "preview.sock"), Receiver) as server:
+                thread = Thread(target=server.handle_request, daemon=True)
+                thread.start()
+                worker = SimpleNamespace(sandbox=server.server_address, store=root, share_dir=shares, ttl=10)
+                payload = {"operation": "preview_model", "model_id": model_id, "view": "right"}
+                result = dispatch(json.dumps(payload), worker)
+                thread.join(timeout=2)
+                self.assertEqual(received, [PREVIEW_PREFIX + b"right\ntest mesh"])
+                self.assertEqual(result["status"], "shared")
+                self.assertEqual(result["view"], "right")
+                self.assertEqual(set(result["downloads"]), {"png"})
+                self.assertEqual(len(list(shares.glob("*/*.png"))), 1)
+                self.assertEqual(dispatch(json.dumps(dict(payload, view="unknown")), worker)["status"], "invalid")
+
     def test_isolated_script_revision_and_share(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -80,8 +119,12 @@ class SandboxStorageTest(unittest.TestCase):
     def test_real_freecad_in_bubblewrap(self):
         runtime = Path(os.environ["FREECAD_TEST_RUNTIME"])
         source = "import os\nassert not os.path.exists('/run')\n" + SOURCE
-        self.assertEqual([name for name, _ in unpack_exports(build(source.encode(), runtime_prefix=runtime))],
-                         list(NAMES))
+        exports = dict(unpack_exports(build(source.encode(), runtime_prefix=runtime)))
+        self.assertEqual(list(exports), list(NAMES))
+        images = [render_preview(exports["model.stl"], view, runtime_prefix=runtime)
+                  for view in ("top", "isometric")]
+        self.assertTrue(all(image.startswith(PNG) for image in images))
+        self.assertNotEqual(*images)
         with self.assertRaises(ValueError):
             build(b"result = None", runtime_prefix=runtime)
 

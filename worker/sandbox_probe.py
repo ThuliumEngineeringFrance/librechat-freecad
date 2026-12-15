@@ -98,7 +98,7 @@ print(f"FreeCAD {'.'.join(FreeCAD.Version()[:3])} : FCStd, STEP et STL généré
 """
 
 
-def sandbox_command(passwd_fd, script_fd, *, runtime_prefix=None, freecad=True, source_fd=None):
+def sandbox_command(passwd_fd, script_fd, *, runtime_prefix=None, freecad=True, source_fd=None, mesh_fd=None):
     python = "/usr/bin/python3"
     freecad_lib = FREECAD_LIB
     args = [str(BWRAP), "--unshare-user", "--disable-userns", "--unshare-pid",
@@ -118,6 +118,8 @@ def sandbox_command(passwd_fd, script_fd, *, runtime_prefix=None, freecad=True, 
         args += ["--ro-bind-try", "/usr/share/freecad", "/usr/share/freecad"]
     if source_fd is not None:
         args += ["--perms", "0444", "--ro-bind-data", str(source_fd), "/input/model.py"]
+    if mesh_fd is not None:
+        args += ["--perms", "0444", "--ro-bind-data", str(mesh_fd), "/input/model.stl"]
     args += ["--proc", "/proc", "--dev", "/dev", "--size", str(SCRATCH_BYTES),
              "--tmpfs", "/tmp", "--remount-ro", "/", "--chdir", "/tmp",
              "--setenv", "HOME", "/tmp", "--setenv", "LC_ALL", "C",

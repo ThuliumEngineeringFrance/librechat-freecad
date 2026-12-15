@@ -1,6 +1,7 @@
 """Run FreeCAD requests from a local Unix socket. No HTTP or download routes."""
 
 import argparse
+from base64 import b64encode
 import json
 import os
 from pathlib import Path
@@ -14,9 +15,10 @@ from time import monotonic
 from uuid import uuid4
 
 from .parameters import FIELDS, load_request
-from .shares import FORMATS, MODEL_ID, publish
+from .shares import FORMATS, MODEL_ID, publish, publish_files
+from .preview_renderer import PNG, VIEWS
 from .cad_script import SOURCE_NAME, parse
-from .sandbox_service import MAX_PYTHON_BYTES, unpack_exports
+from .sandbox_service import MAX_PREVIEW_BYTES, MAX_PYTHON_BYTES, PREVIEW_PREFIX, unpack_exports
 from .sandbox_runner import HEADER
 
 
@@ -24,6 +26,7 @@ MAX_MODELS = 32
 MAX_MODEL_BYTES = 16 * 1024 * 1024
 BUILD_TIMEOUT = 25
 MAX_WIRE_BYTES = 32768
+MAX_VIEW_STL_BYTES = 512 * 1024
 
 
 def process_request(data, store, build, *, source=None, parent=None, language="cad"):
@@ -92,14 +95,13 @@ def run_worker(request_file, output):
     )
 
 
-def run_isolated(endpoint, request_file, output):
+def sandbox_exchange(endpoint, payload, limit):
     deadline = monotonic() + BUILD_TIMEOUT
-    limit = MAX_MODEL_BYTES + HEADER.size
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(BUILD_TIMEOUT)
             client.connect(str(endpoint))
-            client.sendall(request_file.read_bytes())
+            client.sendall(payload)
             client.shutdown(socket.SHUT_WR)
             data = bytearray()
             while len(data) <= limit:
@@ -113,6 +115,13 @@ def run_isolated(endpoint, request_file, output):
                 data.extend(chunk)
     except TimeoutError as exc:
         raise subprocess.TimeoutExpired("FreeCAD isolé", BUILD_TIMEOUT) from exc
+    if len(data) > limit:
+        raise OSError("Réponse du service isolé trop grande")
+    return data
+
+
+def run_isolated(endpoint, request_file, output):
+    data = sandbox_exchange(endpoint, request_file.read_bytes(), MAX_MODEL_BYTES + HEADER.size)
     try:
         exports = list(unpack_exports(data))
     except ValueError as exc:
@@ -120,6 +129,53 @@ def run_isolated(endpoint, request_file, output):
     output.mkdir()
     for name, contents in exports:
         (output / name).write_bytes(contents)
+
+
+def view_mesh(store, model_id):
+    if not isinstance(model_id, str) or not MODEL_ID.fullmatch(model_id):
+        return {"status": "invalid", "message": "Identifiant de modèle invalide."}
+    model = store / model_id
+    mesh = model / FORMATS["stl"]
+    if model.is_symlink() or mesh.is_symlink() or not mesh.is_file():
+        return {"status": "unavailable", "message": "Le STL de ce modèle n’est pas disponible."}
+    with mesh.open("rb") as file:
+        data = file.read(MAX_VIEW_STL_BYTES + 1)
+    if not 0 < len(data) <= MAX_VIEW_STL_BYTES:
+        return {"status": "unavailable", "message": "STL vide ou trop volumineux pour le visualiseur (512 Kio maximum)."}
+    return {"status": "ready", "model_id": model_id, "stl_base64": b64encode(data).decode("ascii")}
+
+
+def preview_model(server, model_id, view, *, publish_link=True):
+    if not isinstance(model_id, str) or not MODEL_ID.fullmatch(model_id) or not isinstance(view, str) or view not in VIEWS:
+        return {"status": "invalid", "message": "Identifiant de modèle ou vue invalide."}
+    if server.sandbox is None:
+        return {"status": "unavailable", "message": "Le calcul isolé est désactivé."}
+    if publish_link and server.share_dir is None:
+        return {"status": "unavailable", "message": "L’aperçu exige le calcul isolé et le partage temporaire."}
+    model = server.store / model_id
+    mesh = model / FORMATS["stl"]
+    if model.is_symlink() or mesh.is_symlink() or not mesh.is_file():
+        return {"status": "unavailable", "message": "Le STL de ce modèle n’est pas disponible."}
+    with mesh.open("rb") as file:
+        contents = file.read(MAX_MODEL_BYTES + 1)
+    if not 0 < len(contents) <= MAX_MODEL_BYTES:
+        return {"status": "invalid", "message": "Taille du STL invalide."}
+    try:
+        image = sandbox_exchange(server.sandbox, PREVIEW_PREFIX + view.encode("ascii") + b"\n" + contents,
+                                 MAX_PREVIEW_BYTES)
+        if not image.startswith(PNG):
+            raise OSError("PNG absent")
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "failed", "message": "Aperçu indisponible : maillage invalide ou trop complexe, ou service isolé indisponible."}
+    if not publish_link:
+        return {"status": "ready", "png_base64": b64encode(image).decode("ascii")}
+    with TemporaryDirectory(prefix=".preview-", dir=server.store) as tmp:
+        file = Path(tmp) / f"preview-{view}.png"
+        file.write_bytes(image)
+        result = publish_files(server.share_dir, server.ttl, model_id, {"png": file})
+    if result["status"] == "shared":
+        result["view"] = view
+    return result
 
 
 def read_script(store, model_id):
@@ -149,6 +205,12 @@ def dispatch(data, server):
         return publish(server.store, server.share_dir, server.ttl, payload)
     if isinstance(payload, dict) and "operation" in payload:
         operation = payload["operation"]
+        if operation == "view_mesh" and payload.keys() == {"operation", "model_id"}:
+            return view_mesh(server.store, payload["model_id"])
+        if operation == "inline_preview" and payload.keys() == {"operation", "model_id"}:
+            return preview_model(server, payload["model_id"], "isometric", publish_link=False)
+        if operation == "preview_model" and payload.keys() == {"operation", "model_id", "view"}:
+            return preview_model(server, payload["model_id"], payload["view"])
         if operation == "read_script" and payload.keys() == {"operation", "model_id"}:
             return read_script(server.store, payload["model_id"])
         if (operation in ("build_script", "build_python")
