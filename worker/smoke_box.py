@@ -10,18 +10,20 @@ import tempfile
 DIMS = (20, 15, 10)
 
 
-def check_bounds(bounds, dims):
+def check_bounds(bounds, dims, tolerance=1e-6):
     actual = (bounds.XMin, bounds.YMin, bounds.ZMin, bounds.XLength, bounds.YLength, bounds.ZLength)
     expected = (0, 0, 0, *dims)
-    if not all(math.isclose(a, b, abs_tol=1e-6) for a, b in zip(actual, expected)):
+    if not all(math.isclose(a, b, abs_tol=tolerance) for a, b in zip(actual, expected)):
         raise RuntimeError(f"Dimensions inattendues : {actual}, attendu : {expected}")
 
 
-def check_solid(shape, dims):
+def check_solid(shape, dims, volume=None):
     if shape.isNull() or not shape.isValid() or len(shape.Solids) != 1:
         raise RuntimeError("Un solide valide est attendu")
     check_bounds(shape.BoundBox, dims)
-    if not math.isclose(shape.Volume, math.prod(dims), rel_tol=1e-8):
+    if volume is None:
+        volume = math.prod(dims)
+    if not math.isclose(shape.Volume, volume, rel_tol=1e-8):
         raise RuntimeError(f"Volume inattendu : {shape.Volume}")
 
 
@@ -72,16 +74,34 @@ def generate(folder):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Générer et vérifier des exports FreeCAD.")
     parser.add_argument("output", type=Path, help="Nouveau dossier de sortie (doit être absent)")
+    parser.add_argument("--request", type=Path, help="Demande JSON ; par défaut, génère la boîte de démonstration")
     args = parser.parse_args()
-    output = args.output.absolute()
-    if output.exists() or output.is_symlink():
-        parser.error(f"Le dossier de sortie existe déjà : {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".demo-", dir=output.parent))
     try:
-        generate(staging)
+        if args.request is None:
+            publish_exports(args.output, generate)
+        else:
+            from functools import partial
+
+            from .generate_model import generate as generate_model
+            from .parameters import load_request
+
+            publish_exports(args.output, partial(generate_model, request=load_request(args.request)))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+def publish_exports(output, build):
+    output = output.absolute()
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"Le dossier de sortie existe déjà : {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".freecad-", dir=output.parent))
+    try:
+        build(staging)
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(f"Le dossier de sortie existe déjà : {output}")
         staging.rename(output)
     finally:
         shutil.rmtree(staging, ignore_errors=True)

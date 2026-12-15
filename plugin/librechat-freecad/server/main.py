@@ -2,6 +2,9 @@
 
 import os
 from pathlib import Path
+from typing import Literal
+
+from pydantic import StrictFloat, StrictInt
 
 from mcp.server.fastmcp import FastMCP
 
@@ -38,6 +41,25 @@ def get_demo_downloads() -> dict:
     if not data_dir:
         return {"status": "unavailable", "message": "FREECAD_PLUGIN_DATA n’est pas configuré."}
     return downloads(Path(data_dir) / "demo")
+
+
+worker_socket = os.getenv("FREECAD_WORKER_SOCKET")
+if worker_socket:
+    from worker_client import submit_model
+
+    @mcp.tool()
+    async def generate_model(
+        shape: Literal["box", "cylinder", "plate_with_holes"],
+        units: Literal["mm", "cm", "in"],
+        parameters: dict[str, StrictFloat | StrictInt],
+    ) -> dict:
+        """Generate private CAD exports; no downloadable links yet. Ask for missing dimensions.
+
+        box: length, width, height. cylinder: diameter, height.
+        plate_with_holes: length, width, thickness, hole_diameter, edge_offset_x, edge_offset_y.
+        Pass only the parameters for the selected shape and use one unit for all dimensions.
+        """
+        return await submit_model(worker_socket, {"shape": shape, "units": units, "parameters": parameters})
 
 
 if __name__ == "__main__":

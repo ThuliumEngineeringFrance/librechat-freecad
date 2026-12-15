@@ -1,6 +1,6 @@
 # LibreChat FreeCAD
 
-**Phase 0 — boîte de démonstration fixe (20 × 15 × 10 mm).** L’agent donne accès depuis le chat à trois téléchargements, sans envoyer les fichiers au modèle : **STL** pour le trancheur (le format n’encode pas les unités ; importer en millimètres), **STEP** pour l’échange CAO et **FCStd** pour l’édition paramétrique dans FreeCAD. Il ne s’agit pas de pièces jointes natives LibreChat. La génération de pièces à la demande et les téléchargements privés restent hors de ce premier lot.
+**Phase 0 — boîte de démonstration fixe (20 × 15 × 10 mm).** L’agent donne accès depuis le chat à trois téléchargements, sans envoyer les fichiers au modèle : **STL** pour le trancheur (le format n’encode pas les unités ; importer en millimètres), **STEP** pour l’échange CAO et **FCStd** pour l’édition paramétrique dans FreeCAD. Il ne s’agit pas de pièces jointes natives LibreChat. La [génération paramétrique](#générer-une-pièce-paramétrique-hors-de-librechat) est disponible en local ; les pièces générées ne sont pas encore téléchargeables depuis le chat.
 
 ## Installation native dans LibreChat, sans Docker ni nouveau proxy
 
@@ -116,6 +116,62 @@ Le paquet conda-forge Linux place `FreeCAD.so` dans `lib/`, d’où le `PYTHONPA
 
 Le script n’importe pas `FreeCADGui`. Il relit les trois fichiers, vérifie les dimensions, le solide STEP et la fermeture du STL. Il modifie également une cote après réouverture du FCStd et vérifie le recalcul sans modifier le fichier d’origine. Le dossier de sortie ne doit pas exister ; il n’est publié qu’après validation des exports.
 
+### Générer une pièce paramétrique hors de LibreChat
+
+Avec le même environnement Python/FreeCAD que ci-dessus, créer un fichier `request.json` contenant par exemple :
+
+```json
+{
+  "shape": "plate_with_holes",
+  "units": "mm",
+  "parameters": {
+    "length": 100,
+    "width": 60,
+    "thickness": 5,
+    "hole_diameter": 5,
+    "edge_offset_x": 10,
+    "edge_offset_y": 15
+  }
+}
+```
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY PYTHONPATH="$CONDA_PREFIX/lib" \
+  python -m worker model-data/plaque --request request.json
+```
+
+Autres formes : `box` (`length`, `width`, `height`) et `cylinder` (`diameter`, `height`). Les unités `mm`, `cm` et `in` sont converties en millimètres. Chaque cote doit être comprise entre 0,1 et 1 000 mm après conversion. La plaque exige au moins 0,1 mm de matière entre les trous et entre chaque trou et le bord. Dans le FCStd, les cotes du brut et les paramètres de perçage de la plaque sont éditables sur l’objet `Blank`.
+
+Le dossier de sortie doit être absent. Il reçoit `model.FCStd`, `model.step` et `model.stl` uniquement après relecture et validation. Importer le STL en millimètres. Garder `model-data/` hors des répertoires statiques publics de LibreChat : ce mode en ligne de commande ne fournit pas d’URL de téléchargement.
+
+Pour valider le worker avec FreeCAD dans ce même environnement :
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY PYTHONPATH="$CONDA_PREFIX/lib" \
+  python -m unittest discover -s tests -p test_freecad_worker.py
+```
+
+### Relier le worker à l’agent (pilote Linux, sans téléchargement)
+
+À réserver à un LibreChat de confiance : le socket autorise la génération et utilise un quota commun, sans identité utilisateur ni isolation par projet. Ne pas activer le pilote sur une instance partagée non maîtrisée. Le worker tourne sur l’hôte avec FreeCAD, sous un compte non privilégié ; le conteneur LibreChat n’a besoin ni de FreeCAD, ni d’un nouveau port, domaine ou proxy. Ne monter **que** le répertoire du socket, jamais celui des modèles.
+
+Depuis la racine du dépôt, avec l’environnement FreeCAD actif et un dossier Linux (pas un montage Windows sous WSL) :
+
+```sh
+install -d -m 700 "$HOME/.local/share/librechat-freecad/sockets"
+env -u DISPLAY -u WAYLAND_DISPLAY PYTHONPATH="$CONDA_PREFIX/lib" \
+  python -m worker.socket_service \
+  "$HOME/.local/share/librechat-freecad/sockets/worker.sock" \
+  "$HOME/.local/share/librechat-freecad/models"
+```
+
+La commande tourne au premier plan. Après arrêt, si `worker.sock` subsiste, le retirer uniquement après avoir confirmé que le service ne tourne plus. Les modèles restent sur l’hôte sous `models/`, un dossier par identifiant renvoyé. Limites du pilote : une génération à la fois, 25 s de calcul, 32 modèles conservés et 16 Mio d’exports par modèle. Il n’y a pas encore de purge automatique ; l’opérateur supprime les dossiers des modèles dont il n’a plus besoin. En production, superviser le worker et fixer aussi des limites système de mémoire et de disque.
+
+- **LibreChat natif** : renseigner `FREECAD_WORKER_SOCKET` dans l’objet `env` de `mcp.json` avec le chemin absolu du socket. Le compte LibreChat doit pouvoir joindre le socket.
+- **LibreChat Docker** : monter le répertoire `sockets` en lecture seule dans `api` (par exemple sous `/run/freecad-worker`) et renseigner `FREECAD_WORKER_SOCKET` dans l’objet `env` de `mcp.json` avec `/run/freecad-worker/worker.sock`. Le compte effectif de l’API doit pouvoir traverser le dossier et se connecter au socket ; si les comptes diffèrent, utiliser un groupe dédié sur le dossier et le socket (`0660`), sans rendre le socket accessible à tous. Conserver les réglages MCP et les montages de la démo existants. Appliquer le montage en recréant uniquement le service `api`.
+
+Après redémarrage, ajouter `generate_model` à l’agent et garder la Skill `freecad-3d`. Exemple : « Génère un cylindre de 25 mm de diamètre et de 40 mm de haut. » L’agent doit confirmer les cotes et l’identifiant, **sans lien de téléchargement**. Sans `FREECAD_WORKER_SOCKET`, le plugin continue de ne proposer que `get_demo_downloads`.
+
 ## Développement local : activer manuellement le plugin `stdio` avec un serveur de fichiers de test
 
 1. Installer `plugin/librechat-freecad` comme enfant immédiat de `DEPLOYMENT_PLUGINS_DIR` (par défaut `./plugin` **dans LibreChat**). En conteneur, monter le paquet en lecture seule et fournir `python3` et les dépendances de `server/requirements.txt` **dans le conteneur API**, dans l’environnement utilisé par `python3`. FreeCAD n’y est pas nécessaire. Sur une version sans Agent Plugins, déclarer `freecad3d` en `stdio` dans `librechat.yaml` avec le chemin vers `server/main.py` et `FREECAD_PLUGIN_DATA` pointant vers le dossier parent de `demo/`, puis reprendre les instructions de la Skill dans l’agent.
@@ -139,7 +195,7 @@ python -m pip install -r plugin/librechat-freecad/server/requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-Ces tests vérifient la découverte et l’appel de l’outil via MCP `stdio`, le lien vers la page statique, l’absence de liens lorsque les fichiers sont incomplets et les réponses du service HTTP de repli. Ils ne valident pas la géométrie ni le rendu dans une instance LibreChat réelle.
+Ces tests vérifient les liens de la démo via MCP `stdio` et HTTP, la validation des demandes paramétriques et le nettoyage des exports incomplets. Sans FreeCAD, le test de géométrie est ignoré. La suite ne valide pas le rendu dans une instance LibreChat réelle.
 
 ### Vérifier les téléchargements dans Chromium
 

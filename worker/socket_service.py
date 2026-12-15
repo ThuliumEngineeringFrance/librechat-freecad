@@ -1,0 +1,135 @@
+"""Run FreeCAD requests from a local Unix socket. No HTTP or download routes."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import socketserver
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic
+from uuid import uuid4
+
+from .parameters import FIELDS, MAX_REQUEST_BYTES, load_request
+
+
+MAX_MODELS = 32
+MAX_MODEL_BYTES = 16 * 1024 * 1024
+BUILD_TIMEOUT = 25
+FORMATS = {"stl": "model.stl", "step": "model.step", "fcstd": "model.FCStd"}
+
+
+def process_request(data, store, build):
+    with TemporaryDirectory(prefix=".request-", dir=store) as staging:
+        root = Path(staging)
+        request_file = root / "request.json"
+        request_file.write_bytes(data)
+        try:
+            request = load_request(request_file)
+        except ValueError as exc:
+            return {"status": "invalid", "message": str(exc)}
+        if sum(1 for path in store.iterdir() if path.name.startswith("model-")) >= MAX_MODELS:
+            return {"status": "unavailable", "message": "Quota local atteint ; contacter l’administrateur."}
+
+        output = root / "exports"
+        try:
+            build(request_file, output)
+            sizes = [output.joinpath(name).stat().st_size for name in FORMATS.values()]
+            if not all(sizes) or sum(sizes) > MAX_MODEL_BYTES:
+                return {"status": "failed", "message": "Taille des exports invalide ou supérieure au quota."}
+            model_id = f"model-{uuid4().hex}"
+            output.rename(store / model_id)
+        except subprocess.TimeoutExpired:
+            return {"status": "failed", "message": "Délai de génération FreeCAD dépassé."}
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"FreeCAD: {type(exc).__name__}", file=sys.stderr)
+            return {"status": "failed", "message": "FreeCAD n’a pas pu générer ou vérifier les exports."}
+
+    return {
+        "status": "generated",
+        "model_id": model_id,
+        "shape": request.shape,
+        "units": "mm",
+        "parameters": dict(zip(FIELDS[request.shape], request.dimensions_mm)),
+        "available_formats": list(FORMATS),
+        "downloads_available": False,
+    }
+
+
+def run_worker(request_file, output):
+    subprocess.run(
+        [sys.executable, "-m", "worker", str(output), "--request", str(request_file)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "HOME", "LANG")
+             if key in os.environ},
+        timeout=BUILD_TIMEOUT, check=True,
+    )
+
+
+class RequestHandler(socketserver.BaseRequestHandler):
+    def read_request(self):
+        deadline = monotonic() + 2
+        line = bytearray()
+        while len(line) <= MAX_REQUEST_BYTES and b"\n" not in line:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            self.request.settimeout(remaining)
+            chunk = self.request.recv(min(1024, MAX_REQUEST_BYTES + 2 - len(line)))
+            if not chunk:
+                break
+            line.extend(chunk)
+        return line
+
+    def handle(self):
+        try:
+            line = self.read_request()
+            if not line.endswith(b"\n") or len(line) > MAX_REQUEST_BYTES + 1:
+                result = {"status": "invalid", "message": "Demande JSON trop longue ou incomplète."}
+            else:
+                try:
+                    result = process_request(line[:-1], self.server.store, self.server.build)
+                except OSError:
+                    result = {"status": "failed", "message": "Stockage FreeCAD indisponible."}
+            self.request.settimeout(2)
+            self.request.sendall(json.dumps(result, ensure_ascii=False).encode("utf-8") + b"\n")
+        except (TimeoutError, BrokenPipeError, ConnectionResetError):
+            return
+
+
+class WorkerServer(getattr(socketserver, "UnixStreamServer", socketserver.BaseServer)):
+    request_queue_size = 2
+
+    def __init__(self, socket_path, store, build=run_worker):
+        if not hasattr(socketserver, "UnixStreamServer"):
+            raise NotImplementedError("Les sockets Unix sont nécessaires")
+        self.store = store
+        self.build = build
+        super().__init__(str(socket_path), RequestHandler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("socket", type=Path, help="Socket absent, dans un dossier dédié")
+    parser.add_argument("store", type=Path, help="Dossier privé de stockage des pièces")
+    args = parser.parse_args()
+    if args.socket.exists() or args.socket.is_symlink():
+        parser.error("Le chemin du socket existe déjà")
+    os.umask(0o077)
+    args.store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.store.is_symlink() or args.store.stat().st_mode & 0o077:
+        parser.error("Le dossier de stockage doit être privé (0700), sans lien symbolique")
+    # Staging directories left by an interrupted run hold no completed model.
+    # Do not clean them here: another service could still be using the same store.
+    with WorkerServer(args.socket, args.store) as server:
+        try:
+            args.socket.chmod(0o660)
+            server.serve_forever()
+        finally:
+            args.socket.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,95 @@
+import asyncio
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from worker.socket_service import FORMATS, WorkerServer, process_request, run_worker
+
+
+SERVER_DIR = Path(__file__).resolve().parents[1] / "plugin" / "librechat-freecad" / "server"
+PAYLOAD = {"shape": "cylinder", "units": "cm", "parameters": {"diameter": 2.5, "height": 4}}
+
+
+def fake_build(request_file, output):
+    output.mkdir()
+    for filename in FORMATS.values():
+        (output / filename).write_bytes(b"example")
+
+
+class WorkerStoreTest(unittest.TestCase):
+    def test_limits_and_errors_preserve_store(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root)
+            data = json.dumps(PAYLOAD).encode()
+            with patch("worker.socket_service.MAX_MODELS", 0):
+                self.assertEqual(process_request(data, store, fake_build)["status"], "unavailable")
+            with patch("worker.socket_service.MAX_MODEL_BYTES", 1):
+                self.assertEqual(process_request(data, store, fake_build)["status"], "failed")
+
+            def timeout(request_file, output):
+                fake_build(request_file, output)
+                raise subprocess.TimeoutExpired("worker", 1)
+
+            self.assertEqual(process_request(data, store, timeout)["status"], "failed")
+            self.assertEqual(list(store.iterdir()), [])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Nécessite les sockets Unix sous Linux")
+class WorkerSocketTest(unittest.TestCase):
+    def test_stdio_worker(self):
+        self.exercise_stdio(fake_build)
+
+    @unittest.skipUnless(find_spec("FreeCAD"), "Nécessite un Python avec FreeCAD")
+    def test_stdio_real_freecad(self):
+        self.exercise_stdio(run_worker)
+
+    def exercise_stdio(self, build):
+        async def call(socket_path, store):
+            params = StdioServerParameters(
+                command=sys.executable, args=[str(SERVER_DIR / "main.py")],
+                env={**os.environ, "FREECAD_WORKER_SOCKET": str(socket_path)},
+            )
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    self.assertEqual({tool.name for tool in tools.tools}, {"get_demo_downloads", "generate_model"})
+                    invalid = await session.call_tool("generate_model", PAYLOAD | {"parameters": {"diameter": 2}})
+                    self.assertFalse(invalid.isError, invalid)
+                    self.assertEqual(json.loads(invalid.content[0].text)["status"], "invalid")
+                    self.assertEqual(list(store.iterdir()), [])
+                    response = await session.call_tool("generate_model", PAYLOAD)
+                    self.assertFalse(response.isError)
+                    result = json.loads(response.content[0].text)
+                    self.assertEqual(result["status"], "generated", result)
+                    self.assertEqual(result["parameters"], {"diameter": 25, "height": 40})
+                    self.assertFalse(result["downloads_available"])
+                    self.assertNotIn(str(store), str(result))
+                    self.assertEqual({file.name for file in (store / result["model_id"]).iterdir()},
+                                     set(FORMATS.values()))
+                    socket_path.unlink()
+                    offline = await session.call_tool("generate_model", PAYLOAD)
+                    self.assertEqual(json.loads(offline.content[0].text)["status"], "unavailable")
+
+        with tempfile.TemporaryDirectory() as root:
+            socket_path = Path(root) / "worker.sock"
+            store = Path(root) / "models"
+            store.mkdir()
+            with WorkerServer(socket_path, store, build) as server:
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    asyncio.run(asyncio.wait_for(call(socket_path, store), timeout=40))
+                finally:
+                    server.shutdown()
+                    thread.join()
