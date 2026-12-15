@@ -47,13 +47,23 @@ worker_socket = os.getenv("FREECAD_WORKER_SOCKET")
 if worker_socket:
     from worker_client import submit_model
 
+    if os.getenv("FREECAD_TEMPORARY_SHARES") == "1":
+        @mcp.tool()
+        async def share_model(model_id: str) -> dict:
+            """Publish temporary links for stored STL, STEP and FCStd without rebuilding.
+
+            Anyone with the links can download. Call only on explicit download or sharing request.
+            Use the exact model_id from generate_model; every call creates new links.
+            """
+            return await submit_model(worker_socket, model_id)
+
     @mcp.tool()
     async def generate_model(
         shape: Literal["box", "cylinder", "plate_with_holes"],
         units: Literal["mm", "cm", "in"],
         parameters: dict[str, StrictFloat | StrictInt],
     ) -> dict:
-        """Generate private CAD exports; no downloadable links yet. Ask for missing dimensions.
+        """Generate private CAD exports. Ask for missing dimensions. Use share_model separately for downloads.
 
         box: length, width, height. cylinder: diameter, height.
         plate_with_holes: length, width, thickness, hole_diameter, edge_offset_x, edge_offset_y.

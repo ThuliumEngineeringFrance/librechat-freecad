@@ -14,12 +14,13 @@ from time import monotonic
 from uuid import uuid4
 
 from .parameters import FIELDS, MAX_REQUEST_BYTES, load_request
+from .shares import FORMATS, publish
 
 
 MAX_MODELS = 32
 MAX_MODEL_BYTES = 16 * 1024 * 1024
 BUILD_TIMEOUT = 25
-FORMATS = {"stl": "model.stl", "step": "model.step", "fcstd": "model.FCStd"}
+
 
 
 def process_request(data, store, build):
@@ -91,7 +92,15 @@ class RequestHandler(socketserver.BaseRequestHandler):
                 result = {"status": "invalid", "message": "Demande JSON trop longue ou incomplète."}
             else:
                 try:
-                    result = process_request(line[:-1], self.server.store, self.server.build)
+                    data = line[:-1]
+                    try:
+                        model_id = json.loads(data) if data.startswith(b'"') else None
+                    except ValueError:
+                        model_id = None
+                    if isinstance(model_id, str):
+                        result = publish(self.server.store, self.server.share_dir, self.server.ttl, model_id)
+                    else:
+                        result = process_request(data, self.server.store, self.server.build)
                 except OSError:
                     result = {"status": "failed", "message": "Stockage FreeCAD indisponible."}
             self.request.settimeout(2)
@@ -103,11 +112,13 @@ class RequestHandler(socketserver.BaseRequestHandler):
 class WorkerServer(getattr(socketserver, "UnixStreamServer", socketserver.BaseServer)):
     request_queue_size = 2
 
-    def __init__(self, socket_path, store, build=run_worker, listener=None):
+    def __init__(self, socket_path, store, build=run_worker, listener=None, share_dir=None, ttl=10):
         if not hasattr(socketserver, "UnixStreamServer"):
             raise NotImplementedError("Les sockets Unix sont nécessaires")
         self.store = store
         self.build = build
+        self.share_dir = share_dir
+        self.ttl = ttl
         super().__init__(str(socket_path), RequestHandler, bind_and_activate=listener is None)
         if listener is not None:
             self.socket.close()
@@ -119,7 +130,15 @@ def main():
     parser.add_argument("socket", type=Path, help="Socket absent, dans un dossier dédié")
     parser.add_argument("store", type=Path, help="Dossier privé de stockage des pièces")
     parser.add_argument("--systemd", action="store_true", help="Utiliser le socket fourni par systemd")
+    parser.add_argument("--share-dir", type=Path, help="Dossier public réservé aux copies temporaires")
+    parser.add_argument("--share-ttl", type=int, default=10, choices=range(1, 61), metavar="MINUTES")
     args = parser.parse_args()
+    if args.share_dir is not None:
+        private, public = args.store.resolve(), args.share_dir.resolve()
+        if (args.share_dir.is_symlink() or not public.is_dir()
+                or private.is_relative_to(public) or public.is_relative_to(private)):
+            parser.error("Les dossiers de stockage privé et de partage doivent être distincts et non imbriqués")
+    share_options = {"share_dir": args.share_dir, "ttl": args.share_ttl}
     if not args.systemd and (args.socket.exists() or args.socket.is_symlink()):
         parser.error("Le chemin du socket existe déjà")
     os.umask(0o077)
@@ -135,11 +154,11 @@ def main():
             if (listener.family != socket.AF_UNIX or listener.getsockname() != str(args.socket)
                     or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
                 parser.error("Socket d’activation inattendu")
-            with WorkerServer(args.socket, args.store, listener=listener) as server:
+            with WorkerServer(args.socket, args.store, listener=listener, **share_options) as server:
                 server.serve_forever()
         return
 
-    with WorkerServer(args.socket, args.store) as server:
+    with WorkerServer(args.socket, args.store, **share_options) as server:
         try:
             args.socket.chmod(0o660)
             server.serve_forever()

@@ -49,21 +49,28 @@ class WorkerSocketTest(unittest.TestCase):
     def test_stdio_worker(self):
         self.exercise_stdio(fake_build)
 
+    def test_stdio_sharing(self):
+        self.exercise_stdio(fake_build, sharing=True)
+
     @unittest.skipUnless(find_spec("FreeCAD"), "Nécessite un Python avec FreeCAD")
     def test_stdio_real_freecad(self):
         self.exercise_stdio(run_worker)
 
-    def exercise_stdio(self, build):
+    def exercise_stdio(self, build, sharing=False):
         async def call(socket_path, store):
             params = StdioServerParameters(
                 command=sys.executable, args=[str(SERVER_DIR / "main.py")],
-                env={**os.environ, "FREECAD_WORKER_SOCKET": str(socket_path)},
+                env={**os.environ, "FREECAD_WORKER_SOCKET": str(socket_path),
+                                     "FREECAD_TEMPORARY_SHARES": "1" if sharing else "0"},
             )
             async with stdio_client(params) as (reader, writer):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     tools = await session.list_tools()
-                    self.assertEqual({tool.name for tool in tools.tools}, {"get_demo_downloads", "generate_model"})
+                    expected_tools = {"get_demo_downloads", "generate_model"}
+                    if sharing:
+                        expected_tools.add("share_model")
+                    self.assertEqual({tool.name for tool in tools.tools}, expected_tools)
                     invalid = await session.call_tool("generate_model", PAYLOAD | {"parameters": {"diameter": 2}})
                     self.assertFalse(invalid.isError, invalid)
                     self.assertEqual(json.loads(invalid.content[0].text)["status"], "invalid")
@@ -77,6 +84,17 @@ class WorkerSocketTest(unittest.TestCase):
                     self.assertNotIn(str(store), str(result))
                     self.assertEqual({file.name for file in (store / result["model_id"]).iterdir()},
                                      set(FORMATS.values()))
+                    if sharing:
+                        self.assertEqual(list(public.iterdir()), [])
+                        args = {"model_id": result["model_id"]}
+                        first = await session.call_tool("share_model", args)
+                        second = await session.call_tool("share_model", args)
+                        a, b = (json.loads(reply.content[0].text) for reply in (first, second))
+                        self.assertEqual(a["status"], "shared")
+                        self.assertEqual(b["status"], "shared")
+                        self.assertNotEqual(a["downloads"], b["downloads"])
+                        self.assertEqual(len(list(public.iterdir())), 2)
+                        self.assertEqual(len(list(store.iterdir())), 1)
                     socket_path.unlink()
                     offline = await session.call_tool("generate_model", PAYLOAD)
                     self.assertEqual(json.loads(offline.content[0].text)["status"], "unavailable")
@@ -85,7 +103,9 @@ class WorkerSocketTest(unittest.TestCase):
             socket_path = Path(root) / "worker.sock"
             store = Path(root) / "models"
             store.mkdir()
-            with WorkerServer(socket_path, store, build) as server:
+            public = Path(root) / "public"
+            public.mkdir()
+            with WorkerServer(socket_path, store, build, share_dir=public if sharing else None) as server:
                 thread = Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:

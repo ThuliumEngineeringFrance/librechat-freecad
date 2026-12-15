@@ -16,6 +16,12 @@ socket_dir="/run/$unit"
 socket="$socket_dir/worker.sock"
 store=/var/lib/librechat-freecad-worker
 compose_worker="$librechat/docker-compose.freecad-worker.yaml"
+share_ttl=${FREECAD_SHARE_MINUTES:-0}
+share_dir=/var/lib/librechat-freecad-shares
+cleanup=librechat-freecad-shares-cleanup
+case "$share_ttl" in 0|[1-9]|[1-5][0-9]|60) ;; *) fail "FREECAD_SHARE_MINUTES doit être compris entre 0 et 60.";; esac
+share_args=
+if [ "$share_ttl" -gt 0 ]; then share_args="--share-dir $share_dir --share-ttl $share_ttl"; fi
 
 # Keep unit values literal; systemd interprets whitespace, specifiers and escapes.
 for value in "$repo" "$python" "$pythonpath" "$user"; do
@@ -46,14 +52,15 @@ check_managed() {
 }
 check_managed "$compose_worker"
 for ext in service socket; do check_managed "/etc/systemd/system/$unit.$ext"; done
+for ext in service timer; do check_managed "/etc/systemd/system/$cleanup.$ext"; done
 
 # Generate a new manifest without rewriting unrelated settings or accepting a different socket.
-"$python" - "$plugin/mcp.json" "$scratch/mcp.json" "$socket" <<'PY'
+"$python" - "$plugin/mcp.json" "$scratch/mcp.json" "$socket" "$share_ttl" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-source, dest, endpoint = sys.argv[1:]
+source, dest, endpoint, ttl = sys.argv[1:]
 config = json.loads(Path(source).read_text(encoding="utf-8"))
 server = config["mcpServers"]["freecad3d"]
 if server.get("type") != "stdio":
@@ -62,6 +69,10 @@ env = server.setdefault("env", {})
 if env.get("FREECAD_WORKER_SOCKET", endpoint) != endpoint:
     raise SystemExit("Un autre socket FreeCAD est déjà configuré.")
 env["FREECAD_WORKER_SOCKET"] = endpoint
+if int(ttl):
+    env["FREECAD_TEMPORARY_SHARES"] = "1"
+else:
+    env.pop("FREECAD_TEMPORARY_SHARES", None)
 Path(dest).write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY
 
@@ -81,6 +92,16 @@ services:
         bind:
           create_host_path: false
 EOF
+if [ "$share_ttl" -gt 0 ]; then
+    cat >> "$scratch/compose.yaml" <<EOF
+      - type: bind
+        source: $share_dir
+        target: /app/client/dist/librechat-freecad-shares
+        read_only: true
+        bind:
+          create_host_path: false
+EOF
+fi
 compose -f "$scratch/compose.yaml" config --quiet
 cat > "$scratch/$unit.socket" <<EOF
 # Managed by librechat-freecad install-worker.sh
@@ -110,7 +131,7 @@ User=$user
 WorkingDirectory=$repo
 Environment=PYTHONPATH=$pythonpath
 Environment=HOME=$store
-ExecStart=$python -m worker.socket_service --systemd $socket $store
+ExecStart=$python -m worker.socket_service --systemd $socket $store $share_args
 StateDirectory=$unit
 StateDirectoryMode=0700
 UMask=0077
@@ -121,9 +142,48 @@ RestrictAddressFamilies=AF_UNIX
 MemoryMax=2G
 TasksMax=64
 EOF
+if [ "$share_ttl" -gt 0 ]; then
+    printf 'ReadWritePaths=%s\n' "$share_dir" >> "$scratch/$unit.service"
+    cat > "$scratch/$cleanup.service" <<EOF
+# Managed by librechat-freecad install-worker.sh
+[Unit]
+Description=Remove expired FreeCAD download copies
+
+[Service]
+Type=oneshot
+User=$user
+WorkingDirectory=$repo
+ExecStart=$python -m worker.shares $share_dir
+ProtectSystem=strict
+ReadWritePaths=$share_dir
+NoNewPrivileges=yes
+PrivateTmp=yes
+EOF
+    cat > "$scratch/$cleanup.timer" <<EOF
+# Managed by librechat-freecad install-worker.sh
+[Unit]
+Description=Clean up temporary FreeCAD shares every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemd-analyze verify "$scratch/$cleanup.service" "$scratch/$cleanup.timer"
+    [ ! -L "$share_dir" ] || fail "Dossier de partage inattendu : $share_dir"
+    sudo install -d -o "$user" -m 0755 "$share_dir"
+    sudo install -m 0644 "$scratch/$cleanup.service" "$scratch/$cleanup.timer" /etc/systemd/system/
+fi
 systemd-analyze verify "$scratch/$unit.service" "$scratch/$unit.socket"
 sudo install -m 0644 "$scratch/$unit.service" "$scratch/$unit.socket" /etc/systemd/system/
 sudo systemctl daemon-reload
+if [ "$share_ttl" -gt 0 ]; then
+    sudo systemctl start "$cleanup.service"
+    sudo systemctl enable --now "$cleanup.timer"
+fi
 sudo systemctl enable --now "$unit.socket"
 if systemctl is-active --quiet "$unit.service"; then sudo systemctl restart "$unit.service"; fi
 [ -S "$socket" ] || fail "Le socket systemd n’a pas été créé : $socket"
@@ -150,4 +210,7 @@ socket.on("end", () => {
 });
 socket.on("timeout", () => socket.destroy(new Error("FreeCAD worker timeout")));
 ' "$socket"
-printf '%s\n' 'Worker connecté. Ajouter generate_model dans l’Agent Builder. Les exports restent privés sur l’hôte.'
+printf '%s\n' 'Worker connecté. Ajouter generate_model dans l’Agent Builder. Les originaux restent privés sur l’hôte.'
+if [ "$share_ttl" -gt 0 ]; then
+    printf 'Ajouter aussi share_model. Copies publiques par lien pendant environ %s min.\n' "$share_ttl"
+fi

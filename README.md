@@ -1,6 +1,6 @@
 # LibreChat FreeCAD
 
-**Phase 0 — boîte de démonstration fixe (20 × 15 × 10 mm).** L’agent donne accès depuis le chat à trois téléchargements, sans envoyer les fichiers au modèle : **STL** pour le trancheur (le format n’encode pas les unités ; importer en millimètres), **STEP** pour l’échange CAO et **FCStd** pour l’édition paramétrique dans FreeCAD. Il ne s’agit pas de pièces jointes natives LibreChat. La [génération paramétrique](#générer-une-pièce-paramétrique-hors-de-librechat) est disponible en local ; les pièces générées ne sont pas encore téléchargeables depuis le chat.
+**Phase 0 — boîte de démonstration fixe (20 × 15 × 10 mm).** L’agent donne accès depuis le chat à trois téléchargements, sans envoyer les fichiers au modèle : **STL** pour le trancheur (le format n’encode pas les unités ; importer en millimètres), **STEP** pour l’échange CAO et **FCStd** pour l’édition paramétrique dans FreeCAD. Il ne s’agit pas de pièces jointes natives LibreChat. La [génération paramétrique](#générer-une-pièce-paramétrique-hors-de-librechat) est disponible en local et via MCP. En Docker, le [partage temporaire](#partager-et-renouveler-les-liens-docker-optionnel) permet de télécharger les pièces générées depuis le chat.
 
 ## Installation native dans LibreChat, sans Docker ni nouveau proxy
 
@@ -151,9 +151,9 @@ env -u DISPLAY -u WAYLAND_DISPLAY PYTHONPATH="$CONDA_PREFIX/lib" \
   python -m unittest discover -s tests -p test_freecad_worker.py
 ```
 
-### Relier le worker à l’agent (pilote Linux, sans téléchargement)
+### Relier le worker à l’agent (pilote Linux)
 
-À réserver à un LibreChat de confiance : le socket autorise la génération et utilise un quota commun, sans identité utilisateur ni isolation par projet. Ne pas activer le pilote sur une instance partagée non maîtrisée. Le worker tourne sur l’hôte avec FreeCAD, sous un compte non privilégié ; le conteneur LibreChat n’a besoin ni de FreeCAD, ni d’un nouveau port, domaine ou proxy. Ne monter **que** le répertoire du socket, jamais celui des modèles.
+À réserver à un LibreChat de confiance : le socket autorise la génération et utilise un quota commun, sans identité utilisateur ni isolation par projet. Ne pas activer le pilote sur une instance partagée non maîtrisée. Le worker tourne sur l’hôte avec FreeCAD, sous un compte non privilégié ; le conteneur LibreChat n’a besoin ni de FreeCAD, ni d’un nouveau port, domaine ou proxy. Ne jamais monter le répertoire des modèles dans LibreChat. Le mode de partage facultatif monte un répertoire distinct qui ne contient que les copies à partager.
 
 **LibreChat Docker Compose (démo déjà installée) :** le script `deploy/docker/install-worker.sh` configure un socket systemd persistant, teste FreeCAD sur l’hôte, met à jour le plugin et recrée uniquement `api`. Il ajoute le fichier `docker-compose.freecad-worker.yaml` et conserve le Compose principal, l’override et le reste de `mcp.json`. Il demande `sudo` pour installer les unités systemd et le groupe du socket. Il ne télécharge pas FreeCAD : il faut un Python capable d’importer `FreeCAD`, `Part`, `Mesh` et `MeshPart` (voir l’environnement conda-forge ci-dessus). Exécuter la commande **sans sudo**, depuis un clone permanent sur le VPS, avec cet environnement activé :
 
@@ -188,7 +188,24 @@ La commande tourne au premier plan. Après arrêt, si `worker.sock` subsiste, le
 - **LibreChat natif** : renseigner `FREECAD_WORKER_SOCKET` dans l’objet `env` de `mcp.json` avec le chemin absolu du socket. Le compte LibreChat doit pouvoir joindre le socket.
 - **LibreChat Docker** : monter le répertoire `sockets` en lecture seule dans `api` (par exemple sous `/run/freecad-worker`) et renseigner `FREECAD_WORKER_SOCKET` dans l’objet `env` de `mcp.json` avec `/run/freecad-worker/worker.sock`. Le compte effectif de l’API doit pouvoir traverser le dossier et se connecter au socket ; si les comptes diffèrent, utiliser un groupe dédié sur le dossier et le socket (`0660`), sans rendre le socket accessible à tous. Conserver les réglages MCP et les montages de la démo existants. Appliquer le montage en recréant uniquement le service `api`.
 
-Après redémarrage, ajouter `generate_model` à l’agent et garder la Skill `freecad-3d`. Exemple : « Génère un cylindre de 25 mm de diamètre et de 40 mm de haut. » L’agent doit confirmer les cotes et l’identifiant, **sans lien de téléchargement**. Sans `FREECAD_WORKER_SOCKET`, le plugin continue de ne proposer que `get_demo_downloads`.
+Après redémarrage, ajouter `generate_model` à l’agent et garder la Skill `freecad-3d`. Exemple : « Génère un cylindre de 25 mm de diamètre et de 40 mm de haut. » L’agent doit confirmer les cotes et l’identifiant. Sans `FREECAD_WORKER_SOCKET`, le plugin continue de ne proposer que `get_demo_downloads`.
+
+#### Partager et renouveler les liens (Docker, optionnel)
+
+Sur une instance de confiance uniquement, relancer l’installateur avec `FREECAD_SHARE_MINUTES` (de 1 à 60). Par exemple avec le FreeCAD empaqueté pour Debian 12 :
+
+```sh
+FREECAD_PYTHON=/usr/bin/python3 \
+FREECAD_PYTHONPATH=/usr/lib/freecad-python3/lib \
+FREECAD_SHARE_MINUTES=10 \
+  sh deploy/docker/install-worker.sh "$HOME/librechat"
+```
+
+Autoriser `share_model` dans l’Agent Builder. Dans le chat, demander les liens STL, STEP et FCStd pour un identifiant `model-…`. Cela fonctionne aussi pour les modèles générés avant l’activation, tant que leurs exports existent. Chaque demande crée de nouveaux liens sans recalculer le modèle ; la génération seule ne publie rien. Pour renouveler depuis une autre conversation, fournir l’identifiant : le plugin n’indexe pas les noms de pièces.
+
+Les copies sont dans `/var/lib/librechat-freecad-shares`, sous un jeton aléatoire de 192 bits. Ce dossier seul est monté en lecture seule sous `client/dist/librechat-freecad-shares` ; les originaux restent privés. Le timer `librechat-freecad-shares-cleanup.timer` supprime les copies expirées toutes les minutes. **Quiconque reçoit le lien peut télécharger sans compte.** La suppression vaut pour la copie à l’origine ; les caches de LibreChat, du navigateur ou du proxy peuvent servir une copie après l’échéance. Il ne s’agit ni de liens signés, ni d’un contrôle d’accès ou d’une révocation stricte. Ne publier que des pièces acceptables pour un partage public par lien.
+
+Sans `FREECAD_SHARE_MINUTES` (ou avec `0`), l’installateur retire l’outil et le montage public. Un timer déjà installé continue à nettoyer les anciennes copies. Pour maintenir le partage lors d’une mise à jour, repasser la durée voulue.
 
 ## Développement local : activer manuellement le plugin `stdio` avec un serveur de fichiers de test
 
