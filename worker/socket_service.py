@@ -15,6 +15,7 @@ from time import monotonic, time
 from uuid import uuid4
 
 
+from .drawing import DIMENSIONS, FRAMES
 from .parameters import FIELDS, load_request
 from .shares import FORMATS, MODEL_ID, TOKEN, URL_PREFIX, publish, publish_files
 from .preview_renderer import PNG, VIEWS
@@ -175,23 +176,35 @@ def share_viewer(server, model_id):
     return result
 
 
-def publish_drawings(folder, model, revision):
+def drawing_allowed(model):
     # Never open script-produced FCStd files outside the isolated Python service.
     source = model / SOURCE_NAME
     original = model / FORMATS['fcstd']
-    if (source.exists() or source.is_symlink() or (model / 'revision.json').exists()
-            or original.is_symlink() or not original.is_file()):
+    return (not model.is_symlink() and not source.exists() and not source.is_symlink()
+            and not (model / 'revision.json').exists() and not original.is_symlink() and original.is_file())
+
+
+def run_drawing(model, output, revision, changes=None):
+    args = [sys.executable, '-m', 'worker.drawing', str(model / FORMATS['fcstd']), str(output), str(revision)]
+    if changes:
+        args.append(json.dumps(changes))
+    subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=10 if changes else 4, check=True)
+
+
+def publish_drawings(folder, model, revision, prepared=None):
+    if not drawing_allowed(model):
         return []
     published = []
     try:
         with TemporaryDirectory(prefix='.sheet-', dir=model) as tmp:
-            subprocess.run([sys.executable, '-m', 'worker.drawing', str(original), tmp, str(revision)],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=4, check=True)
+            if prepared is None:
+                prepared = Path(tmp)
+                run_drawing(model, prepared, revision)
             for size in ('A4', 'A3'):
                 for ext in ('svg', 'pdf'):
                     name = f'{size}.{ext}'
-                    path = Path(tmp) / name
+                    path = prepared / name
                     if not path.is_file() or not 0 < path.stat().st_size <= 1024 * 1024:
                         continue
                     target = folder / f'plan-{revision}-{name}'
@@ -205,10 +218,12 @@ def publish_drawings(folder, model, revision):
     return published
 
 
-def write_frame(folder, mesh, revision, model):
+def write_frame(folder, mesh, revision, model, prepared=None):
     # Publish data before the pointer. A reader never sees a partially written mesh.
     name = f'mesh-{revision}.txt'
-    manifest = {'revision': revision, 'drawings': publish_drawings(folder, model, revision)}
+    manifest = {'revision': revision, 'drawings': publish_drawings(folder, model, revision, prepared)}
+    if prepared and not manifest['drawings']:
+        raise OSError('Aucune feuille publiée')
     for filename, data in [(name, mesh['stl_base64']), ('manifest.json', json.dumps(manifest))]:
         tmp = folder / (filename + '.tmp')
         tmp.write_text(data, encoding='ascii')
@@ -220,21 +235,78 @@ def write_frame(folder, mesh, revision, model):
             old.unlink(missing_ok=True)
 
 
+def active_viewer(server, model):
+    binding = model / '.viewer'
+    if server.share_dir is None or binding.is_symlink() or not binding.is_file():
+        return None
+    token = binding.read_text(encoding='ascii')
+    if not TOKEN.fullmatch(token):
+        return None
+    session = server.share_dir / token
+    folder = session / 'live'
+    if (session.is_symlink() or not session.is_dir() or session.stat().st_mtime <= time()
+            or folder.is_symlink() or not folder.is_dir()):
+        return None
+    return folder
+
+
+def preview_drawing(server, payload):
+    model_id, size = payload['model_id'], payload['size']
+    add, remove = payload['add'], payload['remove']
+    if (not isinstance(model_id, str) or not MODEL_ID.fullmatch(model_id)
+            or not isinstance(size, str) or size not in FRAMES or type(payload['reset']) is not bool
+            or any(not isinstance(items, list) or len(items) > len(DIMENSIONS)
+                   or any(not isinstance(item, str) or item not in DIMENSIONS for item in items)
+                   for items in (add, remove)) or set(add).intersection(remove)):
+        return {'status': 'invalid', 'message': 'Format, identifiant ou sélection de cotes invalide.'}
+    model = server.store / model_id
+    if not drawing_allowed(model):
+        return {'status': 'unavailable', 'message': 'Plan réservé aux modèles paramétriques de generate_model.'}
+    state = model / '.drawing.json'
+    changes = {key: payload[key] for key in ('size', 'add', 'remove', 'reset')}
+    try:
+        live = active_viewer(server, model)
+        revision = json.loads((live / 'manifest.json').read_text())['revision'] if live else 1
+        edit = bool(add or remove or changes['reset'])
+        if live and edit:
+            revision += 1
+        with TemporaryDirectory(prefix='.preview-plan-', dir=model) as tmp:
+            output = Path(tmp)
+            run_drawing(model, output, revision, changes)
+            if (output / 'error.txt').exists():
+                return {'status': 'invalid', 'message': (output / 'error.txt').read_text(encoding='utf-8')}
+            options = json.loads((output / 'options.json').read_text())
+            with (output / 'drawing.png').open('rb') as stream:
+                image = stream.read(MAX_PREVIEW_BYTES + 1)
+            if len(image) > MAX_PREVIEW_BYTES or not image.startswith(PNG):
+                raise ValueError('PNG invalide')
+            if edit:
+                (output / 'options.json').replace(state)
+            result = {'status': 'ready', 'model_id': model_id, 'size': size, **options,
+                      'png_base64': b64encode(image).decode('ascii')}
+            if live and edit:
+                try:
+                    mesh = view_mesh(server.store, model_id)
+                    if mesh['status'] != 'ready':
+                        raise OSError('STL indisponible')
+                    write_frame(live, mesh, revision, model, output)
+                    result['viewer_updated'] = True
+                except OSError:
+                    result['viewer_error'] = 'Cotes enregistrées, mais la vue en ligne n’a pas été actualisée.'
+            return result
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {'status': 'failed', 'message': 'Plan PNG indisponible. Vérifier TechDraw, le cartouche et CairoSVG.'}
+
+
 def sync_viewer(server, parent, result):
     if not parent or server.share_dir is None or result['status'] != 'generated':
         return result
     binding = server.store / parent / '.viewer'
     try:
-        if binding.is_symlink() or not binding.is_file():
+        folder = active_viewer(server, server.store / parent)
+        if folder is None:
             return result
-        token = binding.read_text(encoding='ascii')
-        if not TOKEN.fullmatch(token):
-            return result
-        session = server.share_dir / token
-        folder = session / 'live'
-        if (session.is_symlink() or not session.is_dir() or session.stat().st_mtime <= time()
-                or folder.is_symlink() or not folder.is_dir()):
-            return result
+        token = folder.parent.name
         manifest = json.loads((folder / 'manifest.json').read_text(encoding='ascii'))
         mesh = view_mesh(server.store, result['model_id'])
         if mesh['status'] == 'ready':
@@ -310,6 +382,8 @@ def dispatch(data, server):
         return publish(server.store, server.share_dir, server.ttl, payload)
     if isinstance(payload, dict) and "operation" in payload:
         operation = payload["operation"]
+        if operation == 'preview_drawing' and payload.keys() == {'operation', 'model_id', 'size', 'add', 'remove', 'reset'}:
+            return preview_drawing(server, payload)
         if operation == "share_viewer" and payload.keys() == {"operation", "model_id"}:
             return share_viewer(server, payload["model_id"])
         if operation == "view_mesh" and payload.keys() == {"operation", "model_id"}:
@@ -349,6 +423,14 @@ def dispatch(data, server):
         result = process_request(json.dumps(payload).encode(), server.store, server.build, parent=parent)
         if result['status'] == 'generated':
             result['parent_model_id'] = parent
+            state = model / '.drawing.json'
+            if state.is_file() and not state.is_symlink():
+                try:
+                    options = json.loads(state.read_text())
+                    if options.get('kind') == {'box': 'Box', 'cylinder': 'Cylinder', 'plate_with_holes': 'Plate'}[result['shape']]:
+                        (server.store / result['model_id'] / '.drawing.json').write_text(json.dumps(options))
+                except (OSError, ValueError):
+                    result['drawing_error'] = 'Sélection des cotes non reprise.'
         return sync_viewer(server, parent, result)
     return process_request(data, server.store, server.build)
 

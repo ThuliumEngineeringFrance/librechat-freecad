@@ -54,6 +54,50 @@ class FreeCADWorkerTest(unittest.TestCase):
                         finally:
                             app.closeDocument(doc.Name)
 
+    def test_chat_drawing_dimensions_and_live_update(self):
+        from base64 import b64decode
+        from types import SimpleNamespace
+        from worker.drawing import TEMPLATES
+        from worker.socket_service import dispatch, run_worker, share_viewer
+        from worker.preview_renderer import PNG
+
+        if not (find_spec('TechDraw') and find_spec('cairosvg') and
+                (TEMPLATES / 'A4_Landscape_ISO7200TD.svg').exists()):
+            self.skipTest('Nécessite TechDraw, le cartouche et CairoSVG')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = SimpleNamespace(store=root, share_dir=None, build=run_worker)
+            dims = dict(length=100, width=60, thickness=10, hole_diameter=8, edge_offset_x=10, edge_offset_y=10)
+            request = dict(shape='plate_with_holes', units='mm', parameters=dims)
+            model = dispatch(json.dumps(request).encode(), worker)['model_id']
+            original = (root / model / 'model.FCStd').read_bytes()
+
+            def preview(add=(), remove=(), reset=False):
+                payload = dict(operation='preview_drawing', model_id=model, size='A4',
+                               add=add, remove=remove, reset=reset)
+                return dispatch(json.dumps(payload).encode(), worker)
+
+            first = preview(add=['spacing_x', 'spacing_y'])
+            self.assertEqual(first['status'], 'ready', first.get('message'))
+            self.assertTrue(b64decode(first['png_base64']).startswith(PNG))
+            self.assertFalse((root / model / '.viewer').exists())
+            self.assertEqual(preview(add=['radius'])['status'], 'invalid')
+            worker.share_dir = root / 'librechat-freecad-shares'
+            worker.share_dir.mkdir()
+            live = (root / share_viewer(worker, model)['viewer_url']).parent
+            second = preview(add=['offset_x', 'offset_y'], remove=['width'])
+            self.assertTrue(second['viewer_updated'])
+            self.assertNotIn('width', second['dimensions'])
+            self.assertIn('spacing_x', second['dimensions'])
+            self.assertEqual((root / model / 'model.FCStd').read_bytes(), original)
+            self.assertIn('>80</text>', (live / 'plan-2-A4.svg').read_text(encoding='utf-8'))
+            request['parent_model_id'] = model
+            dims['length'] = 120
+            model = dispatch(json.dumps(request).encode(), worker)['model_id']
+            self.assertIn('>100</text>', (live / 'plan-3-A4.svg').read_text(encoding='utf-8'))
+            self.assertEqual(preview()['dimensions'], second['dimensions'])
+            self.assertEqual(preview(reset=True)['dimensions'], ['height', 'hole_diameter', 'length', 'width'])
+
     def test_headless_live_drawings(self):
         from types import SimpleNamespace
         from worker.drawing import TEMPLATES

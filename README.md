@@ -257,6 +257,17 @@ Après chaque modification synchronisée, l’agent affiche **Voir en 3D** sous 
 
 La session dure 60 minutes à compter de sa création, indépendamment de la durée des téléchargements. Toute personne ayant le lien peut récupérer le maillage et ses révisions pendant ce délai. Fermer la fenêtre ne révoque pas le lien. L’expiration ne ferme pas une vue déjà chargée. Aucun lien n’est publié automatiquement à la génération. Seule une révision avec le `parent_model_id` courant avance la session ; une branche issue d’une ancienne version ne la modifie pas. Ouvrir à nouveau le lien existant plutôt que recréer une session : seule la dernière session créée pour cette version recevra les mises à jour.
 
+#### Afficher et coter le plan dans LibreChat
+
+Ajouter `preview_drawing` à l’agent. Le worker nécessite TechDraw, les cartouches et CairoSVG (voir ci-dessous). L’outil renvoie le PNG directement dans la conversation, sans activer les partages ni MCP Apps. Exemple sur une plaque déjà créée avec `generate_model` :
+
+1. « Affiche la mise en plan A4. »
+2. « Ajoute les entraxes horizontal et vertical. »
+3. « Ajoute les distances des axes aux bords et retire la largeur hors tout. »
+4. « Montre le plan en A3 » ou « Rétablis les cotes par défaut. »
+
+Les champs `add` et `remove` modifient uniquement la cotation ; `reset` restaure la sélection initiale. Les valeurs sont calculées sur la géométrie. Les choix sont conservés par modèle et repris sur les révisions de même forme. Si une session en ligne existe, ses plans SVG et PDF sont mis à jour et visibles par les détenteurs du lien. Aucune nouvelle session n’est ouverte. Les images déjà envoyées dans le chat restent des instantanés. Il ne s’agit pas d’une sélection de points à la souris.
+
 #### Mise en plan 2D dans le visualiseur en ligne
 
 Pour une pièce de `generate_model` (boîte, cylindre, plaque à quatre perçages), ouvrir une nouvelle session `share_viewer`, puis **Mise en plan 2D**. Le worker calcule quatre projections TechDraw sans écran et remplit les modèles paysage `A4_Landscape_ISO7200TD.svg` et `A3_Landscape_ISO7200TD.svg` fournis par Debian dans `/usr/share/freecad/Mod/TechDraw/Templates/`. Les feuilles sont régénérées avec chaque révision de la session ; l’indice est celui de la session, pas une révision approuvée. La date est celle du rendu. Le cartouche indique Yann Challet comme auteur. Les personnes disposant du lien temporaire ont accès aux plans et à ces informations.

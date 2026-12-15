@@ -34,6 +34,11 @@ class ShareTest(unittest.TestCase):
         with patch('worker.socket_service.subprocess.run') as run:
             result = dispatch(json.dumps({'operation': 'share_viewer', 'model_id': self.model.name}), server)
             self.assertEqual(result['status'], 'shared')
+            plan = dict(operation='preview_drawing', model_id=self.model.name, size='A4', add=[], remove=[], reset=False)
+            self.assertEqual(dispatch(json.dumps(plan), server)['status'], 'unavailable')
+            for invalid in [dict(size='../'), dict(add=['foo']), dict(add=['width'], remove=['width']),
+                            dict(model_id='../'), dict(reset=1)]:
+                self.assertEqual(dispatch(json.dumps(plan | invalid), server)['status'], 'invalid')
             run.assert_not_called()
 
     def test_viewer_only_shares_page_with_encoded_mesh_and_static_script(self):

@@ -68,7 +68,7 @@ class WorkerSocketTest(unittest.TestCase):
                     await session.initialize()
                     tools = await session.list_tools()
                     expected_tools = {"get_demo_downloads", "generate_model", "build_cad_script",
-                                      "get_cad_script", "view_model_3d"}
+                                      "get_cad_script", "view_model_3d", "preview_drawing"}
                     viewer = next(tool for tool in tools.tools if tool.name == "view_model_3d")
                     uri = viewer.meta["ui"]["resourceUri"]
                     resource = (await session.read_resource(uri)).contents[0]

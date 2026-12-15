@@ -1,6 +1,7 @@
 """Headless first-angle sheets for the worker's three built-in parametric models."""
 
 from datetime import date
+import json
 import math
 from pathlib import Path
 import sys
@@ -12,6 +13,25 @@ TEMPLATES = Path('/usr/share/freecad/Mod/TechDraw/Templates')
 FRAMES = {'A4': (10, 20, 287, 162), 'A3': (20, 10, 410, 227)}
 TITLES = {'Box': 'Bloc', 'Cylinder': 'Cylindre', 'Plate': 'Plaque percée'}
 ET.register_namespace('', 'http://www.w3.org/2000/svg')
+DEFAULTS = {'Box': {'length', 'width', 'height'}, 'Cylinder': {'diameter', 'height'},
+            'Plate': {'length', 'width', 'height', 'hole_diameter'}}
+HOLE_DIMS = {'spacing_x', 'spacing_y', 'offset_x', 'offset_y'}
+DIMENSIONS = set.union(*DEFAULTS.values(), HOLE_DIMS, {'radius'})
+
+
+def dimension_options(kind, saved, changes):
+    available = DEFAULTS[kind].copy()
+    if kind == 'Plate':
+        available.update(HOLE_DIMS)
+    if kind == 'Cylinder':
+        available.add('radius')
+    selected = DEFAULTS[kind].copy()
+    if saved.get('kind') == kind and not changes.get('reset'):
+        selected = set(saved['dimensions']) & available
+    add, remove = set(changes.get('add', [])), set(changes.get('remove', []))
+    if (add | remove) - available:
+        raise ValueError('Cotes disponibles pour cette pièce : ' + ', '.join(sorted(available)))
+    return {'kind': kind, 'dimensions': sorted((selected | add) - remove)}
 
 
 def layout(size, bounds):
@@ -48,7 +68,7 @@ def projections(shape):
         yield group
 
 
-def annotate(sheet, kind, bounds, positions, scale, blank):
+def annotate(sheet, kind, bounds, positions, scale, blank, selected):
     length, width, height = bounds
     x, y = positions[2]
     half_x, half_y = length*scale/2, width*scale/2
@@ -57,10 +77,10 @@ def annotate(sheet, kind, bounds, positions, scale, blank):
     def label(x, y, text):
         ET.SubElement(notes, 'text', x=str(x), y=str(y)).text = text
 
-    def dimension(x, y, value, angle, prefix=''):
+    def dimension(x, y, value, angle, prefix='', extensions=(8, 8)):
         span = value*scale
         group = ET.SubElement(notes, 'g', transform=f'translate({x},{y}) rotate({angle})')
-        ET.SubElement(group, 'path', d=f'M0 0H{span} M0 -2V8 M{span} -2V8',
+        ET.SubElement(group, 'path', d=f'M0 0H{span} M0 -2V{extensions[0]} M{span} -2V{extensions[1]}',
                       stroke='black', fill='none', **{'stroke-width':'0.22'})
         arrow = min(3, span/3)
         ET.SubElement(group, 'path', d=f'M0 0l{arrow} -.5v1z M{span} 0l-{arrow} -.5v1z')
@@ -68,10 +88,20 @@ def annotate(sheet, kind, bounds, positions, scale, blank):
         center = span/2 if span > len(text)*2.5 else span+3+len(text)*1.2
         ET.SubElement(group, 'text', x=str(center), y='-1.3').text = text
 
-    dimension(x-half_x, y-half_y-10, length, 0, 'Ø' if kind == 'Cylinder' else '')
-    if kind != 'Cylinder':
-        dimension(x-half_x-10, y+half_y, width, -90)
-    dimension(x+half_x+10, positions[1][1]-height*scale/2, height, 90)
+    left, top = x-half_x, y-half_y
+    if 'length' in selected or 'diameter' in selected:
+        gap = 20 if 'spacing_x' in selected or 'offset_x' in selected else 10
+        dimension(left, top-gap, length, 0, 'Ø' if kind == 'Cylinder' else '', (gap-2, gap-2))
+    if 'width' in selected:
+        gap = 20 if 'spacing_y' in selected or 'offset_y' in selected else 10
+        dimension(left-gap, y+half_y, width, -90, extensions=(gap-2, gap-2))
+    if 'height' in selected:
+        dimension(x+half_x+10, positions[1][1]-height*scale/2, height, 90)
+    if 'radius' in selected:
+        reach = half_x/math.sqrt(2)
+        ET.SubElement(notes, 'path', d=f'M{x} {y}l{reach} -{reach}l6 -6h12',
+                      stroke='black', fill='none', **{'stroke-width':'0.22'})
+        label(x+reach+12, y-reach-7, f'R{length/2:.9g}')
     for (cx, cy), title, span in zip(positions, ['Droite','Face','Dessus','Isométrique'],
                                      [height,height,width,(length+width+2*height)/math.sqrt(6)]):
         label(cx, cy+span*scale/2+7, title)
@@ -83,11 +113,21 @@ def annotate(sheet, kind, bounds, positions, scale, blank):
                 radius = diameter*scale/2+1.5
                 ET.SubElement(notes, 'path', d=f'M{cx-radius} {cy}h{2*radius} M{cx} {cy-radius}v{2*radius}',
                               stroke='black', **{'stroke-width':'0.18','stroke-dasharray':'4 0.6 1 0.6'})
-        sheet_width = float(sheet.get('viewBox').split()[2])
-        label(sheet_width*0.65, y+half_y+12, f'4 × Ø{diameter:.9g} traversants · axes à {dx:.9g} / {dy:.9g} mm des bords X / Y')
+        # Chain dimensions from the left and lower edges to the actual hole centres.
+        ex, ey = dx*scale, dy*scale
+        if 'spacing_x' in selected:
+            dimension(left+ex, top-10, length-2*dx, 0, extensions=(8+ey, 8+ey))
+        if 'offset_x' in selected:
+            dimension(left, top-10, dx, 0, extensions=(8, 8+ey))
+        if 'spacing_y' in selected:
+            dimension(left-10, y+half_y-ey, width-2*dy, -90, extensions=(8+ex, 8+ex))
+        if 'offset_y' in selected:
+            dimension(left-10, y+half_y, dy, -90, extensions=(8, 8+ex))
+        if 'hole_diameter' in selected:
+            label(x, y+half_y+12, f'4 × Ø{diameter:.9g} traversants')
 
 
-def render(model, output, revision):
+def render(model, output, revision, changes=None):
     import FreeCAD as app
     import Part
     import TechDraw
@@ -95,6 +135,14 @@ def render(model, output, revision):
     doc = app.openDocument(str(model.resolve()))
     try:
         part = next(doc.getObject(name) for name in TITLES if doc.getObject(name) is not None)
+        state = model.parent / '.drawing.json'
+        saved = json.loads(state.read_text()) if state.is_file() and not state.is_symlink() else {}
+        try:
+            options = dimension_options(part.Name, saved, changes or {})
+        except ValueError as exc:
+            (output / 'error.txt').write_text(str(exc), encoding='utf-8')
+            return
+        (output / 'options.json').write_text(json.dumps(options), encoding='ascii')
         box = part.Shape.BoundBox
         bounds = (box.XLength, box.YLength, box.ZLength)
         groups = list(projections(part.Shape))
@@ -120,11 +168,14 @@ def render(model, output, revision):
                 for layer in group:
                     layer.set('stroke-width', str(.45/scale))
                 ET.SubElement(sheet, 'g', transform=f'translate({x},{y}) scale({scale})').append(group)
-            annotate(sheet, part.Name, bounds, positions, scale, doc.getObject('Blank'))
+            annotate(sheet, part.Name, bounds, positions, scale, doc.getObject('Blank'), options['dimensions'])
             svg = ET.tostring(sheet, encoding='utf-8')
             (output / f'{size}.svg').write_bytes(svg)
             try:
                 import cairosvg
+                if changes and changes['size'] == size:
+                    cairosvg.svg2png(bytestring=svg, write_to=str(output / 'drawing.png'),
+                                     output_width=1680, background_color='white')
                 pdf = cairosvg.svg2pdf(bytestring=svg)
             except (ImportError, OSError):
                 continue
@@ -134,4 +185,5 @@ def render(model, output, revision):
 
 
 if __name__ == '__main__':
-    render(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))
+    render(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]),
+           json.loads(sys.argv[4]) if len(sys.argv) > 4 else None)

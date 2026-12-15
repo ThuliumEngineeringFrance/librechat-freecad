@@ -77,6 +77,34 @@ if worker_socket:
             content.append(TextContent(type='text', text=f"[Voir en 3D]({result['viewer_url']})"))
         return CallToolResult(content=content, structuredContent=result)
 
+    @mcp.tool()
+    async def preview_drawing(
+        model_id: str,
+        size: Literal['A4', 'A3'] = 'A4',
+        add: list[Literal['length', 'width', 'height', 'diameter', 'radius', 'hole_diameter',
+                          'spacing_x', 'spacing_y', 'offset_x', 'offset_y']] | None = None,
+        remove: list[Literal['length', 'width', 'height', 'diameter', 'radius', 'hole_diameter',
+                             'spacing_x', 'spacing_y', 'offset_x', 'offset_y']] | None = None,
+        reset: bool = False,
+    ) -> CallToolResult:
+        """Show a dimensioned 2D plan as an inline PNG for an existing generate_model part.
+
+        Omit edits to view only. Add/remove dimension labels, never change geometry. Reset restores
+        defaults before edits. Box/plate: length, width, height (thickness). Cylinder: diameter,
+        radius, height. Plate: hole_diameter, spacing_x/y (hole centres), offset_x/y (edge to centre).
+        Edits persist and update any active viewer; no new share is created.
+        """
+        result = await submit_model(worker_socket, {'operation': 'preview_drawing', 'model_id': model_id,
+                                    'size': size, 'add': add or [], 'remove': remove or [], 'reset': reset},
+                                    reply_limit=3 * 1024 * 1024)
+        image = result.pop('png_base64', None)
+        if result.get('status') != 'ready' or not image:
+            return CallToolResult(isError=True, content=[TextContent(
+                type='text', text=result.get('message', 'Plan indisponible.'))])
+        return CallToolResult(content=[TextContent(type='text', text=json.dumps(result, ensure_ascii=False)),
+                                      ImageContent(type='image', mimeType='image/png', data=image)],
+                              structuredContent=result)
+
     @mcp.resource(VIEWER_URI, mime_type="text/html;profile=mcp-app")
     def model_viewer() -> str:
         template = Path(__file__).with_name("model-viewer.html")

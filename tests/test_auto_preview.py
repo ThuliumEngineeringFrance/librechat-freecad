@@ -17,6 +17,27 @@ MODEL = 'model-' + 'a' * 32
 
 
 class AutomaticPreviewTest(unittest.IsolatedAsyncioTestCase):
+    async def test_inline_drawing_without_sharing(self):
+        encoded = base64.b64encode(PNG + bytes(40000)).decode()
+
+        async def submit(socket, payload, **kwargs):
+            self.assertEqual(payload, dict(operation='preview_drawing', model_id=MODEL, size='A3',
+                                           add=['spacing_x'], remove=[], reset=False))
+            self.assertGreater(kwargs['reply_limit'], len(encoded))
+            return {'status': 'ready', 'dimensions': ['spacing_x'], 'png_base64': encoded}
+
+        with patch.dict(os.environ, FREECAD_WORKER_SOCKET='test', FREECAD_TEMPORARY_SHARES='0',
+                        FREECAD_PYTHON_SANDBOX='0'), patch.object(sys, 'path', [str(SERVER), *sys.path]), \
+                patch('worker_client.submit_model', submit):
+            tools = runpy.run_path(str(SERVER / 'main.py'))
+            response = await tools['mcp'].call_tool('preview_drawing', {
+                'model_id': MODEL, 'size': 'A3', 'add': ['spacing_x']})
+            text, image = response.content
+            self.assertEqual(image.data, encoded)
+            self.assertEqual(image.mimeType, 'image/png')
+            self.assertNotIn('png_base64', response.structuredContent)
+            self.assertEqual(json.loads(text.text), response.structuredContent)
+
     async def test_revision_link_after_image(self):
         url = 'librechat-freecad-shares/test/live/viewer.html'
         published = []
