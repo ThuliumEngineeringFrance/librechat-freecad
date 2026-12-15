@@ -203,6 +203,27 @@ Opérations : `box(longueur, largeur, hauteur)`, `cylinder(diamètre, hauteur)`,
 
 `get_cad_script(model_id)` renvoie le texte exact. Pour une révision, appeler `build_cad_script` avec le texte complet corrigé et `parent_model_id` ; le worker renvoie un nouvel identifiant et ne modifie pas l’ancien modèle. Les versions comptent dans le quota normal. Si `share_model` est activé et demandé, il renvoie aussi `model.py` pour ces modèles. Ce fichier est la source du langage du plugin, pas un script FreeCAD autonome.
 
+#### Prétest Python FreeCAD isolé (Debian 12)
+
+Le plugin n’exécute pas encore de Python libre. Ce prétest lance exclusivement une boîte de contrôle intégrée au dépôt, sans toucher aux modèles ni à LibreChat. Il nécessite le FreeCAD de Debian et `sudo apt install bubblewrap`. Depuis le clone du plugin sur l’hôte, avec le même compte que celui ayant installé le worker :
+
+```sh
+sudo systemd-run --wait --pipe --collect \
+  -p User="$(id -un)" -p WorkingDirectory="$(pwd -P)" \
+  -p NoNewPrivileges=yes -p ProtectSystem=strict -p PrivateTmp=yes \
+  -p 'RestrictAddressFamilies=AF_UNIX AF_NETLINK' -p MemoryMax=2G -p TasksMax=64 \
+  -p RuntimeMaxSec=30s -p KillMode=control-group \
+  /usr/bin/python3 -B -m worker.sandbox_probe
+```
+
+Le test vérifie les espaces de noms, une interface de boucle locale seule, l’absence de chemins et variables hôte ciblés et de privilèges effectifs, puis génère et relit un FCStd, un STEP et un STL dans un `/tmp` limité à 32 Mio. Les exports du test ne sont pas conservés. Ajouter `--kernel-only` pour ne vérifier que l’isolation de base. En cas d’échec, ne pas désactiver les protections ni tenter une exécution hors du bac à sable. Le test ne suffit pas à qualifier la sécurité d’une exécution Python arbitraire et ne change ni les outils MCP ni le déploiement.
+
+En développement Linux, le même prétest accepte `--runtime-prefix` avec le chemin d’un environnement FreeCAD dédié (contenant `bin/python` et `lib/FreeCAD.so`). Seul cet environnement est monté en lecture seule sous `/runtime` en plus des dépendances système du prétest. Ne pas passer un dossier personnel ou partagé en guise d’environnement. Ce mode ne valide pas le paquet Debian 12.
+
+`AF_NETLINK` est autorisé uniquement dans cette unité de prétest : Bubblewrap s’en sert pour initialiser la boucle locale dans son nouvel espace réseau. Avec `AF_UNIX` seul (configuration actuelle du worker), le prétest échoue sur `NETLINK_ROUTE` dans notre environnement WSL. La commande ne modifie pas l’unité existante et n’autorise ni `AF_INET` ni `AF_INET6`.
+
+Pour un pilote réservé à des utilisateurs de confiance, Bubblewrap partage toujours le noyau de l’hôte. Avant d’activer le Python libre : prévoir un compte de calcul distinct, un runtime en lecture seule et limité aux dépendances requises, aucun montage de données privées, des limites par tâche et un transfert borné des seuls exports autorisés. Les exports, notamment FCStd, restent non fiables et ne doivent pas être rouverts par le service de confiance. Pour des utilisateurs non fiables ou un VPS sensible, préférer une VM dédiée. Dans les deux cas, le worker de confiance conserve les scripts, les versions et les liens de téléchargement ; LibreChat ne change pas.
+
 #### Partager et renouveler les liens (Docker, optionnel)
 
 Sur une instance de confiance uniquement, relancer l’installateur avec `FREECAD_SHARE_MINUTES` (de 1 à 60). Par exemple avec le FreeCAD empaqueté pour Debian 12 :
