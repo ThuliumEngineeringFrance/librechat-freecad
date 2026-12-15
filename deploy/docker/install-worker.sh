@@ -127,12 +127,14 @@ EOF
 fi
 
 # Generate a new manifest without rewriting unrelated settings or accepting a different socket.
-"$python" - "$plugin/mcp.json" "$scratch/mcp.json" "$socket" "$share_ttl" "$sandbox_enabled" <<'PY'
+"$python" - "$plugin/mcp.json" "$scratch/mcp.json" "$socket" "$share_ttl" "$sandbox_enabled" "${FREECAD_AUTO_VIEWER:-0}" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-source, dest, endpoint, ttl, sandbox_enabled = sys.argv[1:]
+source, dest, endpoint, ttl, sandbox_enabled, auto_viewer = sys.argv[1:]
+if auto_viewer not in ('0', '1') or (auto_viewer == '1' and not int(ttl)):
+    raise SystemExit('FREECAD_AUTO_VIEWER doit valoir 0 ou 1 et nécessite le partage temporaire si activé.')
 config = json.loads(Path(source).read_text(encoding="utf-8"))
 server = config["mcpServers"]["freecad3d"]
 if server.get("type") != "stdio":
@@ -141,6 +143,7 @@ env = server.setdefault("env", {})
 if env.get("FREECAD_WORKER_SOCKET", endpoint) != endpoint:
     raise SystemExit("Un autre socket FreeCAD est déjà configuré.")
 env["FREECAD_WORKER_SOCKET"] = endpoint
+env["FREECAD_AUTO_VIEWER"] = auto_viewer
 if int(ttl):
     env["FREECAD_TEMPORARY_SHARES"] = "1"
 else:

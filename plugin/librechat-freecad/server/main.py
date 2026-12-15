@@ -52,6 +52,15 @@ if worker_socket:
 
     async def build_with_preview(payload: dict) -> CallToolResult:
         result = await submit_model(worker_socket, payload)
+        if (result.get('status') == 'generated' and payload.get('parent_model_id')
+                and not result.get('viewer_url') and not result.get('viewer_error')
+                and os.getenv('FREECAD_TEMPORARY_SHARES') == '1' and os.getenv('FREECAD_AUTO_VIEWER') == '1'):
+            session = await submit_model(worker_socket, {'operation': 'share_viewer', 'model_id': result['model_id']})
+            if session.get('status') == 'shared' and session.get('viewer_url'):
+                result['viewer_url'] = session['viewer_url']
+                result['viewer_expires_in_minutes'] = session['expires_in_minutes']
+            else:
+                result['viewer_error'] = session.get('message', 'Visualiseur indisponible.')
         images = []
         if result.get("status") == "generated" and os.getenv("FREECAD_PYTHON_SANDBOX") == "1":
             # Separate request: a rendering timeout must not lose the saved model ID.
@@ -63,7 +72,10 @@ if worker_socket:
             else:
                 result["preview_error"] = preview.get("message", "Aperçu indisponible.")
         text = TextContent(type="text", text=json.dumps(result, ensure_ascii=False))
-        return CallToolResult(content=[text, *images], structuredContent=result)
+        content = [text, *images]
+        if result.get('viewer_url'):
+            content.append(TextContent(type='text', text=f"[Voir en 3D]({result['viewer_url']})"))
+        return CallToolResult(content=content, structuredContent=result)
 
     @mcp.resource(VIEWER_URI, mime_type="text/html;profile=mcp-app")
     def model_viewer() -> str:
@@ -89,8 +101,9 @@ if worker_socket:
         async def share_viewer(model_id: str) -> dict:
             """Open a stored model online in a browser via a temporary interactive 3D viewer link.
 
-            Only on an explicit live viewing request. Anyone with the link can retrieve the mesh
-            and subsequent revisions of this model for 60 minutes. Warn the user.
+            Only on an explicit online viewing request. Anyone with the link can access the mesh,
+            available A4/A3 drawings and revisions for 60 minutes. Warn the user. For built-in
+            parametric models, the Mise en plan 2D tab offers SVG and optional PDF exports.
             Return viewer_url as a Markdown link. No manual download or MCP Apps required.
             """
             return await submit_model(worker_socket, {"operation": "share_viewer", "model_id": model_id})

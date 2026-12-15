@@ -253,7 +253,17 @@ Avec le partage temporaire activé, ajouter `share_viewer` à l’agent et deman
 
 Cliquer sur **Fenêtre dédiée** pour détacher la vue (si le navigateur autorise les fenêtres), ou **Plein écran**. Maj + glisser déplace la caméra. La page visible vérifie `manifest.json` toutes les deux secondes et récupère le maillage uniquement en cas de changement (STL de 512 Kio maximum avant encodage). L’orientation, le zoom et le déplacement sont conservés. Le bouton d’actualisation suspend uniquement la consultation locale.
 
+Après chaque modification synchronisée, l’agent affiche **Voir en 3D** sous le PNG, sans prolonger la session. Pour créer aussi un lien lorsqu’aucune session n’est active, passer `FREECAD_AUTO_VIEWER=1` à chaque exécution de `deploy/docker/install-worker.sh` avec `FREECAD_SHARE_MINUTES` positif. Cette option (désactivée par défaut) publie le maillage des révisions de tous les utilisateurs du plugin, pas celui des créations initiales. Le lien donne accès sans authentification à la pièce et à ses mises à jour.
+
 La session dure 60 minutes à compter de sa création, indépendamment de la durée des téléchargements. Toute personne ayant le lien peut récupérer le maillage et ses révisions pendant ce délai. Fermer la fenêtre ne révoque pas le lien. L’expiration ne ferme pas une vue déjà chargée. Aucun lien n’est publié automatiquement à la génération. Seule une révision avec le `parent_model_id` courant avance la session ; une branche issue d’une ancienne version ne la modifie pas. Ouvrir à nouveau le lien existant plutôt que recréer une session : seule la dernière session créée pour cette version recevra les mises à jour.
+
+#### Mise en plan 2D dans le visualiseur en ligne
+
+Pour une pièce de `generate_model` (boîte, cylindre, plaque à quatre perçages), ouvrir une nouvelle session `share_viewer`, puis **Mise en plan 2D**. Le worker calcule quatre projections TechDraw sans écran et remplit les modèles paysage `A4_Landscape_ISO7200TD.svg` et `A3_Landscape_ISO7200TD.svg` fournis par Debian dans `/usr/share/freecad/Mod/TechDraw/Templates/`. Les feuilles sont régénérées avec chaque révision de la session ; l’indice est celui de la session, pas une révision approuvée. La date est celle du rendu. Le cartouche indique Yann Challet comme auteur. Les personnes disposant du lien temporaire ont accès aux plans et à ces informations.
+
+**Prérequis sur l’hôte Debian** : FreeCAD 0.20.2 avec TechDraw, `freecad-common` et, pour les PDF, `python3-cairosvg` et `fonts-dejavu-core` dans l’environnement du worker. Installer si nécessaire avec `sudo apt install freecad-common python3-cairosvg fonts-dejavu-core`. L’export SVG fonctionne sans CairoSVG. Pour imprimer à l’échelle, choisir le format correspondant et 100 % sans ajustement, de préférence depuis le PDF.
+
+**Limites** : les cotes SVG sont indicatives, sans tolérances ni validation métier. Le FCStd reste inchangé. Les scripts CAO et Python sont exclus ; aucun document provenant du bac à sable n’est ouvert par le moteur de plans. Si les modèles sont absents ou le rendu dépasse 4 secondes, la vue 3D reste disponible. La vue intégrée MCP Apps ne publie pas de feuille.
 
 #### Rendu 3D et commandes
 

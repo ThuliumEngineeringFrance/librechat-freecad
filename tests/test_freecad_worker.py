@@ -54,6 +54,48 @@ class FreeCADWorkerTest(unittest.TestCase):
                         finally:
                             app.closeDocument(doc.Name)
 
+    def test_headless_live_drawings(self):
+        from types import SimpleNamespace
+        from worker.drawing import TEMPLATES
+        from worker.socket_service import dispatch, run_worker, share_viewer
+
+        if not find_spec('TechDraw') or not (TEMPLATES / 'A4_Landscape_ISO7200TD.svg').exists():
+            self.skipTest('Nécessite TechDraw avec le cartouche ISO7200TD')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = SimpleNamespace(store=root, share_dir=root / 'librechat-freecad-shares', build=run_worker)
+            worker.share_dir.mkdir()
+            for kind, dims, text in [
+                ('box', dict(length=120, width=80, height=20), 'Bloc'),
+                ('cylinder', dict(diameter=30, height=15), 'Ø30'),
+                ('plate_with_holes', dict(length=100, width=60, thickness=10, hole_diameter=8,
+                                           edge_offset_x=10, edge_offset_y=10), '4 × Ø8'),
+            ]:
+                request = dict(shape=kind, units='mm', parameters=dims)
+                result = dispatch(json.dumps(request).encode(), worker)
+                session = share_viewer(worker, result['model_id'])
+                live = (root / session['viewer_url']).parent
+                for revision in (1, 2):
+                    if revision == 2:
+                        request['parent_model_id'] = result['model_id']
+                        dims['thickness' if kind == 'plate_with_holes' else 'height'] = 17
+                        child = dispatch(json.dumps(request).encode(), worker)
+                        self.assertEqual(child['viewer_url'], session['viewer_url'])
+                        self.assertFalse((live / 'plan-1-A4.svg').exists())
+                    manifest = json.loads((live / 'manifest.json').read_text())
+                    self.assertEqual(manifest['revision'], revision)
+                    for size in ('A4', 'A3'):
+                        if not (TEMPLATES / f'{size}_Landscape_ISO7200TD.svg').exists():
+                            continue
+                        self.assertIn(size + '.svg', manifest['drawings'])
+                        svg = (live / f'plan-{revision}-{size}.svg').read_text(encoding='utf-8')
+                        for value in (text, 'Yann Challet', 'AVANT-PROJET'):
+                            self.assertIn(value, svg)
+                        if revision == 2:
+                            self.assertIn('>17</text>', svg)
+                        if find_spec('cairosvg'):
+                            self.assertTrue((live / f'plan-{revision}-{size}.pdf').read_bytes().startswith(b'%PDF'))
+
     def assert_holes(self, app, shape, length, diameter):
         for x in (10, length - 10):
             for y in (15, 45):

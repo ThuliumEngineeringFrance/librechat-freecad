@@ -17,6 +17,35 @@ MODEL = 'model-' + 'a' * 32
 
 
 class AutomaticPreviewTest(unittest.IsolatedAsyncioTestCase):
+    async def test_revision_link_after_image(self):
+        url = 'librechat-freecad-shares/test/live/viewer.html'
+        published = []
+
+        async def submit(socket, payload, **kwargs):
+            if payload.get('operation') == 'inline_preview':
+                return {'status': 'ready', 'png_base64': base64.b64encode(PNG).decode()}
+            if payload.get('operation') == 'share_viewer':
+                published.append(payload['model_id'])
+                return {'status': 'shared', 'viewer_url': url, 'expires_in_minutes': 60}
+            result = {'status': 'generated', 'model_id': MODEL}
+            if published:
+                result['viewer_url'] = url
+            return result
+
+        with patch.dict(os.environ, FREECAD_WORKER_SOCKET='test', FREECAD_AUTO_VIEWER='1',
+                        FREECAD_TEMPORARY_SHARES='1', FREECAD_PYTHON_SANDBOX='1'), patch.object(
+                sys, 'path', [str(SERVER), *sys.path]), patch('worker_client.submit_model', submit):
+            generate = runpy.run_path(str(SERVER / 'main.py'))['generate_model']
+            initial = await generate('box', 'mm', {})
+            self.assertNotIn('viewer_url', initial.structuredContent)
+            self.assertFalse(published)
+            for _ in range(2):
+                response = await generate('box', 'mm', {}, parent_model_id=MODEL)
+                _, image, link = response.content
+                self.assertEqual(image.type, 'image')
+                self.assertEqual(link.text, f'[Voir en 3D]({url})')
+            self.assertEqual(published, [MODEL])
+
     async def test_generation_and_revisions_attach_private_image(self):
         image = PNG + bytes(40000)
         with TemporaryDirectory() as tmp, patch.dict(os.environ, FREECAD_WORKER_SOCKET='test',

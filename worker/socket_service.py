@@ -16,7 +16,7 @@ from uuid import uuid4
 
 
 from .parameters import FIELDS, load_request
-from .shares import FORMATS, MODEL_ID, TOKEN, publish, publish_files
+from .shares import FORMATS, MODEL_ID, TOKEN, URL_PREFIX, publish, publish_files
 from .preview_renderer import PNG, VIEWS
 from .cad_script import SOURCE_NAME, parse
 from .sandbox_service import MAX_PREVIEW_BYTES, MAX_PYTHON_BYTES, PREVIEW_PREFIX, unpack_exports
@@ -164,7 +164,7 @@ def share_viewer(server, model_id):
         page.write_text(html + '<script src="./viewer.js"></script>' + footer, encoding="utf-8")
         renderer = template.with_name('cad.min.js').read_text(encoding='utf-8')
         js.write_text(script.replace('/* CAD_RENDERER */', renderer), encoding="utf-8")
-        write_frame(Path(tmp), mesh, 1)
+        write_frame(Path(tmp), mesh, 1, server.store / model_id)
         files = {path.name: path for path in Path(tmp).iterdir()}
         result = publish_files(server.share_dir, 60, model_id, files, live=True)
     if result["status"] == "shared":
@@ -175,16 +175,49 @@ def share_viewer(server, model_id):
     return result
 
 
-def write_frame(folder, mesh, revision):
+def publish_drawings(folder, model, revision):
+    # Never open script-produced FCStd files outside the isolated Python service.
+    source = model / SOURCE_NAME
+    original = model / FORMATS['fcstd']
+    if (source.exists() or source.is_symlink() or (model / 'revision.json').exists()
+            or original.is_symlink() or not original.is_file()):
+        return []
+    published = []
+    try:
+        with TemporaryDirectory(prefix='.sheet-', dir=model) as tmp:
+            subprocess.run([sys.executable, '-m', 'worker.drawing', str(original), tmp, str(revision)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=4, check=True)
+            for size in ('A4', 'A3'):
+                for ext in ('svg', 'pdf'):
+                    name = f'{size}.{ext}'
+                    path = Path(tmp) / name
+                    if not path.is_file() or not 0 < path.stat().st_size <= 1024 * 1024:
+                        continue
+                    target = folder / f'plan-{revision}-{name}'
+                    staging = target.with_suffix('.tmp')
+                    staging.write_bytes(path.read_bytes())
+                    staging.chmod(0o644)
+                    staging.replace(target)
+                    published.append(name)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'FreeCAD drawing: {type(exc).__name__}', file=sys.stderr)
+    return published
+
+
+def write_frame(folder, mesh, revision, model):
     # Publish data before the pointer. A reader never sees a partially written mesh.
     name = f'mesh-{revision}.txt'
-    for filename, data in [(name, mesh['stl_base64']), ('manifest.json', json.dumps({'revision': revision}))]:
+    manifest = {'revision': revision, 'drawings': publish_drawings(folder, model, revision)}
+    for filename, data in [(name, mesh['stl_base64']), ('manifest.json', json.dumps(manifest))]:
         tmp = folder / (filename + '.tmp')
         tmp.write_text(data, encoding='ascii')
         tmp.chmod(0o644)
         tmp.replace(folder / filename)
     if revision > 1:
         (folder / f'mesh-{revision-1}.txt').unlink(missing_ok=True)
+        for old in folder.glob(f'plan-{revision-1}-*'):
+            old.unlink(missing_ok=True)
 
 
 def sync_viewer(server, parent, result):
@@ -205,11 +238,13 @@ def sync_viewer(server, parent, result):
         manifest = json.loads((folder / 'manifest.json').read_text(encoding='ascii'))
         mesh = view_mesh(server.store, result['model_id'])
         if mesh['status'] == 'ready':
-            write_frame(folder, mesh, manifest['revision'] + 1)
+            write_frame(folder, mesh, manifest['revision'] + 1, server.store / result['model_id'])
         else:
             result['viewer_error'] = mesh['message']
         # Only the current tip can advance this session, not a fork of an old revision.
         binding.replace(server.store / result['model_id'] / '.viewer')
+        if mesh['status'] == 'ready':
+            result['viewer_url'] = f'{URL_PREFIX}/{token}/live/viewer.html'
     except (OSError, ValueError, KeyError, TypeError):
         result['viewer_error'] = 'Synchronisation du visualiseur impossible.'
     return result

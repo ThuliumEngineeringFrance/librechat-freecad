@@ -19,8 +19,32 @@
   canvas:active { cursor: grabbing; }
   nav { display: flex; gap: .4em; flex-wrap: wrap; margin: .5em 0; }
   p { margin: .5em 0; }
+  [hidden] { display: none !important; }
+  button[aria-pressed="true"]:not(#sync) { background: #19374d; color: white; }
+  #sheet { background: #e6edf3; padding: 10px; }
+  #paper { display: block; width: 100%; max-height: 72vh; object-fit: contain; background: white; }
+  #sheet nav { align-items: center; gap: 1em; }
+  @media print {
+    body:has(#sheet:not([hidden])) > :not(#sheet), #sheet nav { display: none; }
+    .live body, #sheet { margin: 0; padding: 0; max-width: none; }
+    #paper { max-height: none; }
+  }
 </style>
+<style id="paper-size"></style>
 <p id="status" role="status">En attente du maillage FreeCAD…</p>
+<nav id="tabs" class="online" hidden aria-label="Affichage">
+  <button id="model-tab" aria-pressed="true">Modèle 3D</button>
+  <button id="sheet-tab" aria-pressed="false">Mise en plan 2D</button>
+</nav>
+<section id="sheet" hidden>
+  <nav aria-label="Plan technique">
+    <select id="format" aria-label="Format de feuille"></select>
+    <a id="pdf" download>PDF</a><a id="svg" download>SVG</a>
+    <button id="print">Imprimer</button><span>Échelle automatique · Avant-projet</span>
+  </nav>
+  <img id="paper" alt="Plan technique en projection européenne">
+</section>
+<div id="model">
 <div class="stage">
   <canvas id="view" aria-label="Vue 3D interactive du modèle FreeCAD" tabindex="0"></canvas>
   <div id="cube" aria-label="Orientation"></div>
@@ -36,11 +60,14 @@
   <button id="iso">Isométrique</button><button id="front">Face</button><button id="top">Dessus</button>
   <button id="in" aria-label="Zoom avant">+</button><button id="out" aria-label="Zoom arrière">−</button>
   <button id="right">Droite</button><button id="reset">Recentrer</button>
+</nav>
+<p>Glisser ou utiliser les flèches pour tourner. Molette ou boutons pour zoomer. Maj + glisser pour déplacer.</p>
+</div>
+<nav class="online" aria-label="Session">
   <button class="online" id="sync" aria-pressed="true">Actualisation auto : oui</button>
   <button class="online" id="popup">Fenêtre dédiée</button>
   <button class="online" id="full">Plein écran</button>
 </nav>
-<p>Glisser ou utiliser les flèches pour tourner. Molette ou boutons pour zoomer. Maj + glisser pour déplacer.</p>
 <script>
 'use strict';
 /* CAD_RENDERER */
@@ -203,6 +230,35 @@ send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',
 function startLive() {
   const sync=document.querySelector('#sync'), popup=document.querySelector('#popup');
   let revision=0, enabled=true, busy=false;
+  const byId=id=>document.getElementById(id);
+  const format=byId('format'), paper=byId('paper');
+  function showSheet(active) {
+    byId('sheet').hidden=!active;
+    byId('model').hidden=active;
+    byId('model-tab').setAttribute('aria-pressed',String(!active));
+    byId('sheet-tab').setAttribute('aria-pressed',String(active));
+    if (!active) refresh();
+  }
+  byId('model-tab').onclick=()=>showSheet(false);
+  byId('sheet-tab').onclick=()=>showSheet(true);
+  byId('print').onclick=()=>window.print();
+  function updateSheets(files=[]) {
+    const sizes=['A4','A3'].filter(size=>files.includes(size+'.svg'));
+    byId('tabs').hidden=!sizes.length;
+    paper.removeAttribute('src');
+    if (!sizes.length) { showSheet(false); return; }
+    const selected=format.value;
+    format.replaceChildren(...sizes.map(size=>new Option(size,size)));
+    if (sizes.includes(selected)) format.value=selected;
+    format.onchange=()=>{
+      const size=format.value, path=`./plan-${revision}-${size}`;
+      byId('paper-size').textContent=`@page {size: ${size} landscape; margin: 0;}`;
+      byId('pdf').hidden=!files.includes(size+'.pdf');
+      byId('pdf').href=path+'.pdf';
+      byId('svg').href=paper.src=path+'.svg';
+    };
+    format.onchange();
+  }
   const report=label=>{ status.textContent=`${label} · ${triangles.length} triangles · vue ${revision}`; };
   async function load(path) {
     const response=await fetch(path,{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(8000)});
@@ -213,13 +269,14 @@ function startLive() {
     if (!enabled || busy || document.hidden) return;
     busy=true;
     try {
-      const next=(await (await load('./manifest.json')).json()).revision;
+      const {revision:next,drawings}=await (await load('./manifest.json')).json();
       if (!Number.isSafeInteger(next) || next<1) throw Error('Version invalide');
       if (next>revision) {
         const encoded=await (await load(`./mesh-${next}.txt`)).text();
         if (!enabled) return;
         triangles=decodeSTL(encoded);
         revision=next;
+        updateSheets(drawings);
         refresh();
       }
       if (enabled) report('Synchronisé');

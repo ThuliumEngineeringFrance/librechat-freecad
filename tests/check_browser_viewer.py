@@ -5,6 +5,7 @@ from pathlib import Path
 from math import cos, sin, tau
 from struct import pack
 import sys
+import json
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from functools import partial
@@ -114,6 +115,14 @@ def check_online(page):
         model.mkdir()
         (model / 'model.stl').write_bytes(b'solid test\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendsolid test')
         result = share_viewer(worker, model.name)
+        live = public / result['viewer_url']
+        def sheets(revision):
+            for size in ('A4', 'A3'):
+                live.with_name(f'plan-{revision}-{size}.svg').write_text(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="297" height="210"/>')
+            live.with_name('manifest.json').write_text(json.dumps({
+                'revision': revision, 'drawings': ['A4.svg', 'A3.svg']}))
+        sheets(1)
         page.set_default_timeout(5000)
         downloads = []
         page.on('download', downloads.append)
@@ -128,14 +137,22 @@ def check_online(page):
                 initial = page.locator('#view').evaluate('el => el.toDataURL()')
                 page.locator('#in').click()
                 page.wait_for_function("prev => document.querySelector('canvas').toDataURL() !== prev", arg=initial)
+                page.locator('#sheet-tab').click()
+                page.locator('#format').select_option('A3')
+                page.wait_for_function("document.querySelector('#paper').naturalWidth === 297")
+                assert not page.locator('#pdf').is_visible()
                 page.locator('#sync').click()
                 child = root / ('model-' + 'b' * 32)
                 child.mkdir()
                 (child / 'model.stl').write_bytes((model / 'model.stl').read_bytes().replace(b'1 0 0', b'2 0 0'))
                 sync_viewer(worker, model.name, {'status': 'generated', 'model_id': child.name})
+                sheets(2)
                 page.get_by_text('En pause').wait_for()
                 page.locator('#sync').click()
                 page.get_by_text('vue 2').wait_for()
+                assert page.locator('#paper').is_visible()
+                assert page.locator('#svg').get_attribute('href').endswith('plan-2-A3.svg')
+                page.locator('#model-tab').click()
                 assert page.evaluate('zoom') == 1.2
                 with page.expect_popup() as popup:
                     page.locator('#popup').click()
@@ -145,6 +162,7 @@ def check_online(page):
                 (next_model / 'model.stl').write_bytes((model / 'model.stl').read_bytes())
                 sync_viewer(worker, child.name, {'status': 'generated', 'model_id': next_model.name})
                 popup.value.get_by_text('vue 3').wait_for(timeout=6000)
+                assert not popup.value.locator('#sheet-tab').is_visible()
                 popup.value.close()
             finally:
                 server.shutdown()

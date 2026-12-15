@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from base64 import b64encode
 
@@ -25,6 +26,15 @@ class ShareTest(unittest.TestCase):
         for fmt, name in FORMATS.items():
             (self.model / name).write_text(fmt, encoding="utf-8")
         (self.model / "private.json").touch()
+
+    def test_script_models_never_enter_host_drawing_process(self):
+        from worker.cad_script import SOURCE_NAME
+        server = SimpleNamespace(store=self.store, share_dir=self.public, ttl=10)
+        (self.model / SOURCE_NAME).write_text('result = None')
+        with patch('worker.socket_service.subprocess.run') as run:
+            result = dispatch(json.dumps({'operation': 'share_viewer', 'model_id': self.model.name}), server)
+            self.assertEqual(result['status'], 'shared')
+            run.assert_not_called()
 
     def test_viewer_only_shares_page_with_encoded_mesh_and_static_script(self):
         server = SimpleNamespace(store=self.store, share_dir=None, ttl=10)
@@ -57,7 +67,7 @@ class ShareTest(unittest.TestCase):
                 (output / name).write_bytes(b'new mesh')
 
         server = SimpleNamespace(store=self.store, share_dir=self.public, ttl=10, build=build)
-        dispatch(json.dumps({'operation': 'share_viewer', 'model_id': self.model.name}), server)
+        session = dispatch(json.dumps({'operation': 'share_viewer', 'model_id': self.model.name}), server)
         folder, = self.public.iterdir()
         expiry = folder.stat().st_mtime
         manifest = folder / 'live/manifest.json'
@@ -67,6 +77,7 @@ class ShareTest(unittest.TestCase):
         payload['parent_model_id'] = self.model.name
         child = dispatch(json.dumps(payload), server)
         self.assertEqual(child['status'], 'generated', child)
+        self.assertEqual(child['viewer_url'], session['viewer_url'])
         self.assertEqual(json.loads(manifest.read_text())['revision'], 2)
         self.assertEqual(folder.stat().st_mtime, expiry)
         self.assertFalse((folder / 'live/mesh-1.txt').exists())
@@ -74,7 +85,9 @@ class ShareTest(unittest.TestCase):
         self.assertEqual(json.loads(manifest.read_text())['revision'], 2)
         os.utime(folder, (1000, 1000))
         payload['parent_model_id'] = child['model_id']
-        self.assertEqual(dispatch(json.dumps(payload), server)['status'], 'generated')
+        expired = dispatch(json.dumps(payload), server)
+        self.assertEqual(expired['status'], 'generated')
+        self.assertNotIn('viewer_url', expired)
         self.assertEqual(json.loads(manifest.read_text())['revision'], 2)
 
     def test_expire_and_republish_without_regeneration(self):
