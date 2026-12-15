@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+import socket
 import socketserver
 import subprocess
 import sys
@@ -102,20 +103,24 @@ class RequestHandler(socketserver.BaseRequestHandler):
 class WorkerServer(getattr(socketserver, "UnixStreamServer", socketserver.BaseServer)):
     request_queue_size = 2
 
-    def __init__(self, socket_path, store, build=run_worker):
+    def __init__(self, socket_path, store, build=run_worker, listener=None):
         if not hasattr(socketserver, "UnixStreamServer"):
             raise NotImplementedError("Les sockets Unix sont nécessaires")
         self.store = store
         self.build = build
-        super().__init__(str(socket_path), RequestHandler)
+        super().__init__(str(socket_path), RequestHandler, bind_and_activate=listener is None)
+        if listener is not None:
+            self.socket.close()
+            self.socket = listener
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("socket", type=Path, help="Socket absent, dans un dossier dédié")
     parser.add_argument("store", type=Path, help="Dossier privé de stockage des pièces")
+    parser.add_argument("--systemd", action="store_true", help="Utiliser le socket fourni par systemd")
     args = parser.parse_args()
-    if args.socket.exists() or args.socket.is_symlink():
+    if not args.systemd and (args.socket.exists() or args.socket.is_symlink()):
         parser.error("Le chemin du socket existe déjà")
     os.umask(0o077)
     args.store.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -123,6 +128,17 @@ def main():
         parser.error("Le dossier de stockage doit être privé (0700), sans lien symbolique")
     # Staging directories left by an interrupted run hold no completed model.
     # Do not clean them here: another service could still be using the same store.
+    if args.systemd:
+        if os.getenv("LISTEN_PID") != str(os.getpid()) or os.getenv("LISTEN_FDS") != "1":
+            parser.error("Un seul socket d’activation systemd est attendu")
+        with socket.socket(fileno=3) as listener:
+            if (listener.family != socket.AF_UNIX or listener.getsockname() != str(args.socket)
+                    or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+                parser.error("Socket d’activation inattendu")
+            with WorkerServer(args.socket, args.store, listener=listener) as server:
+                server.serve_forever()
+        return
+
     with WorkerServer(args.socket, args.store) as server:
         try:
             args.socket.chmod(0o660)

@@ -155,7 +155,25 @@ env -u DISPLAY -u WAYLAND_DISPLAY PYTHONPATH="$CONDA_PREFIX/lib" \
 
 À réserver à un LibreChat de confiance : le socket autorise la génération et utilise un quota commun, sans identité utilisateur ni isolation par projet. Ne pas activer le pilote sur une instance partagée non maîtrisée. Le worker tourne sur l’hôte avec FreeCAD, sous un compte non privilégié ; le conteneur LibreChat n’a besoin ni de FreeCAD, ni d’un nouveau port, domaine ou proxy. Ne monter **que** le répertoire du socket, jamais celui des modèles.
 
-Depuis la racine du dépôt, avec l’environnement FreeCAD actif et un dossier Linux (pas un montage Windows sous WSL) :
+**LibreChat Docker Compose (démo déjà installée) :** le script `deploy/docker/install-worker.sh` configure un socket systemd persistant, teste FreeCAD sur l’hôte, met à jour le plugin et recrée uniquement `api`. Il ajoute le fichier `docker-compose.freecad-worker.yaml` et conserve le Compose principal, l’override et le reste de `mcp.json`. Il demande `sudo` pour installer les unités systemd et le groupe du socket. Il ne télécharge pas FreeCAD : il faut un Python capable d’importer `FreeCAD`, `Part`, `Mesh` et `MeshPart` (voir l’environnement conda-forge ci-dessus). Exécuter la commande **sans sudo**, depuis un clone permanent sur le VPS, avec cet environnement activé :
+
+```sh
+FREECAD_PYTHON="$(command -v python)" FREECAD_PYTHONPATH="$CONDA_PREFIX/lib" \
+  sh deploy/docker/install-worker.sh "$HOME/librechat"
+```
+
+Si le `python3` système sait déjà importer ces modules sans `PYTHONPATH`, lancer simplement `sh deploy/docker/install-worker.sh "$HOME/librechat"`. Le worker démarre à la demande et stocke les exports sous `/var/lib/librechat-freecad-worker` sur l’hôte. Les journaux sont disponibles avec `sudo journalctl -u librechat-freecad-worker.service -n 50`.
+
+**Important :** pour les futures commandes Compose qui recréent `api`, conserver les trois fichiers. Depuis le dossier LibreChat :
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.override.yaml \
+  -f docker-compose.freecad-worker.yaml ps
+```
+
+Pour mettre à jour, avancer le clone du plugin avec `git pull --ff-only` puis relancer le script. Ne pas supprimer le clone : c’est le répertoire de travail du service.
+
+**Démarrage manuel (natif ou développement) :** depuis la racine du dépôt, avec l’environnement FreeCAD actif et un dossier Linux (pas un montage Windows sous WSL) :
 
 ```sh
 install -d -m 700 "$HOME/.local/share/librechat-freecad/sockets"
