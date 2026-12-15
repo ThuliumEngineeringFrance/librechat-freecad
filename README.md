@@ -190,6 +190,19 @@ La commande tourne au premier plan. Après arrêt, si `worker.sock` subsiste, le
 
 Après redémarrage, ajouter `generate_model` à l’agent et garder la Skill `freecad-3d`. Exemple : « Génère un cylindre de 25 mm de diamètre et de 40 mm de haut. » L’agent doit confirmer les cotes et l’identifiant. Sans `FREECAD_WORKER_SOCKET`, le plugin continue de ne proposer que `get_demo_downloads`.
 
+#### Soumettre, relire et modifier un script CAO
+
+Dans l’Agent Builder, ajouter `build_cad_script` et `get_cad_script`. Le premier reçoit le texte complet d’un script en syntaxe Python restreinte (3 000 octets, 16 opérations au plus). Le worker interprète les opérations autorisées ; il n’exécute pas le texte comme du Python. Toutes les cotes sont en millimètres. Chaque ligne affecte une forme à un nom unique ; le dernier nom doit être `result`. Les commentaires sont conservés. Exemple : un volume de maison en A de 100 × 100 mm au sol, haut de 120 mm :
+
+```python
+# Volume extérieur de la maison
+result = prism('xz', [(0, 0), (100, 0), (50, 120)], 100)
+```
+
+Opérations : `box(longueur, largeur, hauteur)`, `cylinder(diamètre, hauteur)`, `prism(plan, points, longueur)` (`xy`, `xz` ou `yz`, extrusion sur l’axe positif restant), `move(forme, dx, dy, dz)`, `cut(forme, outil)` et `fuse(forme, autre)`. Les références désignent des formes déjà définies. Les arguments numériques sont littéraux ; les imports, appels libres, calculs, boucles et accès aux attributs ne sont pas pris en charge. Chaque étape doit produire un solide valide. Le FCStd de ce mode contient la géométrie finale ; éditer la source pour changer les opérations.
+
+`get_cad_script(model_id)` renvoie le texte exact. Pour une révision, appeler `build_cad_script` avec le texte complet corrigé et `parent_model_id` ; le worker renvoie un nouvel identifiant et ne modifie pas l’ancien modèle. Les versions comptent dans le quota normal. Si `share_model` est activé et demandé, il renvoie aussi `model.py` pour ces modèles. Ce fichier est la source du langage du plugin, pas un script FreeCAD autonome.
+
 #### Partager et renouveler les liens (Docker, optionnel)
 
 Sur une instance de confiance uniquement, relancer l’installateur avec `FREECAD_SHARE_MINUTES` (de 1 à 60). Par exemple avec le FreeCAD empaqueté pour Debian 12 :

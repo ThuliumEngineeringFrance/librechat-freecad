@@ -54,7 +54,7 @@ def add_model(doc, request, vector):
     return result, (length, width, thickness), volume
 
 
-def generate(folder, request):
+def generate(folder, request, *, builder=None):
     import FreeCAD as app
     import Mesh
     import MeshPart
@@ -63,10 +63,14 @@ def generate(folder, request):
     fcstd, step, stl = (str(folder / f"model.{ext}") for ext in ("FCStd", "step", "stl"))
     doc = app.newDocument("GeneratedModel")
     try:
-        model, bounds, volume = add_model(doc, request, app.Vector)
+        if builder is None:
+            model, bounds, volume = add_model(doc, request, app.Vector)
+            origin = (0, 0, 0)
+        else:
+            model, bounds, volume, origin = builder(doc)
         name = model.Name
         doc.recompute()
-        check_solid(model.Shape, bounds, volume)
+        check_solid(model.Shape, bounds, volume, origin)
         doc.saveAs(fcstd)
         model.Shape.exportStep(step)
         MeshPart.meshFromShape(
@@ -77,15 +81,15 @@ def generate(folder, request):
 
     doc = app.openDocument(fcstd)
     try:
-        check_solid(doc.getObject(name).Shape, bounds, volume)
+        check_solid(doc.getObject(name).Shape, bounds, volume, origin)
     finally:
         app.closeDocument(doc.Name)
 
     shape = Part.Shape()
     shape.read(step)
-    check_solid(shape, bounds, volume)
+    check_solid(shape, bounds, volume, origin)
     mesh = Mesh.Mesh(stl)
     if not mesh.CountFacets or not mesh.isSolid():
         raise RuntimeError("Le fichier STL ne contient pas de maillage fermé")
-    check_bounds(mesh.BoundBox, bounds, tolerance=2 * STL_DEFLECTION_MM)
+    check_bounds(mesh.BoundBox, bounds, tolerance=2 * STL_DEFLECTION_MM, origin=origin)
     print("FreeCAD", ".".join(app.Version()[:3]))

@@ -54,7 +54,7 @@ class WorkerSocketTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("FreeCAD"), "Nécessite un Python avec FreeCAD")
     def test_stdio_real_freecad(self):
-        self.exercise_stdio(run_worker)
+        self.exercise_stdio(run_worker, sharing=True)
 
     def exercise_stdio(self, build, sharing=False):
         async def call(socket_path, store):
@@ -67,7 +67,7 @@ class WorkerSocketTest(unittest.TestCase):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     tools = await session.list_tools()
-                    expected_tools = {"get_demo_downloads", "generate_model"}
+                    expected_tools = {"get_demo_downloads", "generate_model", "build_cad_script", "get_cad_script"}
                     if sharing:
                         expected_tools.add("share_model")
                     self.assertEqual({tool.name for tool in tools.tools}, expected_tools)
@@ -95,6 +95,29 @@ class WorkerSocketTest(unittest.TestCase):
                         self.assertNotEqual(a["downloads"], b["downloads"])
                         self.assertEqual(len(list(public.iterdir())), 2)
                         self.assertEqual(len(list(store.iterdir())), 1)
+                    if build is run_worker:
+                        source = "# Maison en A\nresult = prism('xz', [(0, 0), (100, 0), (50, 120)], 100)\n"
+
+                        async def script_call(tool, arguments):
+                            reply = await session.call_tool(tool, arguments)
+                            self.assertFalse(reply.isError, reply)
+                            return json.loads(reply.content[0].text)
+
+                        first = await script_call("build_cad_script", {"source": source})
+                        self.assertEqual(first["status"], "generated", first)
+                        previous = first["model_id"]
+                        self.assertEqual((await script_call("get_cad_script", {"model_id": previous}))["source"], source)
+                        updated = source.replace("120", "140")
+                        second = await script_call("build_cad_script", {"source": updated, "parent_model_id": previous})
+                        self.assertEqual(second["status"], "generated", second)
+                        self.assertNotEqual(previous, second["model_id"])
+                        self.assertEqual(second["parent_model_id"], previous)
+                        self.assertEqual((store / previous / "model.py").read_bytes(), source.encode())
+                        self.assertEqual((store / second["model_id"] / "model.py").read_bytes(), updated.encode())
+                        if sharing:
+                            link = await script_call("share_model", {"model_id": previous})
+                            url = link["downloads"]["python"]["url"]
+                            self.assertEqual((public / url.split("/", 1)[1]).read_bytes(), source.encode())
                     socket_path.unlink()
                     offline = await session.call_tool("generate_model", PAYLOAD)
                     self.assertEqual(json.loads(offline.content[0].text)["status"], "unavailable")

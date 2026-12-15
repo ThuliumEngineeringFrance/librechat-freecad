@@ -13,23 +13,28 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
-from .parameters import FIELDS, MAX_REQUEST_BYTES, load_request
-from .shares import FORMATS, publish
+from .parameters import FIELDS, load_request
+from .shares import FORMATS, MODEL_ID, publish
+from .cad_script import MAX_SOURCE_BYTES, SOURCE_NAME, parse
 
 
 MAX_MODELS = 32
 MAX_MODEL_BYTES = 16 * 1024 * 1024
 BUILD_TIMEOUT = 25
+MAX_WIRE_BYTES = 32768
 
 
-
-def process_request(data, store, build):
+def process_request(data, store, build, *, source=None, parent=None):
     with TemporaryDirectory(prefix=".request-", dir=store) as staging:
         root = Path(staging)
-        request_file = root / "request.json"
-        request_file.write_bytes(data)
+        request_file = root / (SOURCE_NAME if source is not None else "request.json")
         try:
-            request = load_request(request_file)
+            if source is None:
+                request_file.write_bytes(data)
+                request = load_request(request_file)
+            else:
+                parse(source)
+                request_file.write_bytes(source.encode("utf-8"))
         except ValueError as exc:
             return {"status": "invalid", "message": str(exc)}
         if sum(1 for path in store.iterdir() if path.name.startswith("model-")) >= MAX_MODELS:
@@ -42,6 +47,9 @@ def process_request(data, store, build):
             if not all(sizes) or sum(sizes) > MAX_MODEL_BYTES:
                 return {"status": "failed", "message": "Taille des exports invalide ou supérieure au quota."}
             model_id = f"model-{uuid4().hex}"
+            if source is not None:
+                (output / SOURCE_NAME).write_bytes(source.encode("utf-8"))
+                (output / "revision.json").write_text(json.dumps({"parent_model_id": parent}), encoding="utf-8")
             output.rename(store / model_id)
         except subprocess.TimeoutExpired:
             return {"status": "failed", "message": "Délai de génération FreeCAD dépassé."}
@@ -49,6 +57,10 @@ def process_request(data, store, build):
             print(f"FreeCAD: {type(exc).__name__}", file=sys.stderr)
             return {"status": "failed", "message": "FreeCAD n’a pas pu générer ou vérifier les exports."}
 
+    if source is not None:
+        return {"status": "generated", "model_id": model_id, "parent_model_id": parent,
+                "units": "mm", "script_available": True, "available_formats": [*FORMATS, "python"],
+                "downloads_available": False}
     return {
         "status": "generated",
         "model_id": model_id,
@@ -61,8 +73,9 @@ def process_request(data, store, build):
 
 
 def run_worker(request_file, output):
+    flag = "--script" if request_file.name == SOURCE_NAME else "--request"
     subprocess.run(
-        [sys.executable, "-m", "worker", str(output), "--request", str(request_file)],
+        [sys.executable, "-m", "worker", str(output), flag, str(request_file)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env={key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "HOME", "LANG")
              if key in os.environ},
@@ -70,16 +83,53 @@ def run_worker(request_file, output):
     )
 
 
+def read_script(store, model_id):
+    if not isinstance(model_id, str) or not MODEL_ID.fullmatch(model_id):
+        return {"status": "invalid", "message": "Identifiant de modèle invalide."}
+    model = store / model_id
+    source = model / SOURCE_NAME
+    if model.is_symlink() or source.is_symlink() or not source.is_file():
+        return {"status": "unavailable", "message": "Ce modèle n’a pas de script enregistré."}
+    with source.open("rb") as file:
+        data = file.read(MAX_SOURCE_BYTES + 1)
+    if len(data) > MAX_SOURCE_BYTES:
+        return {"status": "unavailable", "message": "Script enregistré trop grand."}
+    return {"status": "ready", "model_id": model_id, "source": data.decode("utf-8")}
+
+
+def dispatch(data, server):
+    try:
+        payload = json.loads(data)
+    except (ValueError, RecursionError):
+        return {"status": "invalid", "message": "Demande JSON invalide."}
+    if isinstance(payload, str):
+        return publish(server.store, server.share_dir, server.ttl, payload)
+    if isinstance(payload, dict) and "operation" in payload:
+        operation = payload["operation"]
+        if operation == "read_script" and payload.keys() == {"operation", "model_id"}:
+            return read_script(server.store, payload["model_id"])
+        if (operation == "build_script" and payload.keys() == {"operation", "source", "parent_model_id"}
+                and isinstance(payload["source"], str)):
+            parent = payload["parent_model_id"]
+            if parent is not None:
+                previous = read_script(server.store, parent)
+                if previous["status"] != "ready":
+                    return previous
+            return process_request(data, server.store, server.build, source=payload["source"], parent=parent)
+        return {"status": "invalid", "message": "Opération de script invalide."}
+    return process_request(data, server.store, server.build)
+
+
 class RequestHandler(socketserver.BaseRequestHandler):
     def read_request(self):
         deadline = monotonic() + 2
         line = bytearray()
-        while len(line) <= MAX_REQUEST_BYTES and b"\n" not in line:
+        while len(line) <= MAX_WIRE_BYTES and b"\n" not in line:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise TimeoutError
             self.request.settimeout(remaining)
-            chunk = self.request.recv(min(1024, MAX_REQUEST_BYTES + 2 - len(line)))
+            chunk = self.request.recv(min(1024, MAX_WIRE_BYTES + 2 - len(line)))
             if not chunk:
                 break
             line.extend(chunk)
@@ -88,19 +138,11 @@ class RequestHandler(socketserver.BaseRequestHandler):
     def handle(self):
         try:
             line = self.read_request()
-            if not line.endswith(b"\n") or len(line) > MAX_REQUEST_BYTES + 1:
+            if not line.endswith(b"\n") or len(line) > MAX_WIRE_BYTES + 1:
                 result = {"status": "invalid", "message": "Demande JSON trop longue ou incomplète."}
             else:
                 try:
-                    data = line[:-1]
-                    try:
-                        model_id = json.loads(data) if data.startswith(b'"') else None
-                    except ValueError:
-                        model_id = None
-                    if isinstance(model_id, str):
-                        result = publish(self.server.store, self.server.share_dir, self.server.ttl, model_id)
-                    else:
-                        result = process_request(data, self.server.store, self.server.build)
+                    result = dispatch(line[:-1], self.server)
                 except OSError:
                     result = {"status": "failed", "message": "Stockage FreeCAD indisponible."}
             self.request.settimeout(2)

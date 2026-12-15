@@ -5,7 +5,7 @@ import json
 
 
 
-MAX_REQUEST_BYTES = 4096
+MAX_WIRE_BYTES = 32768
 
 
 async def submit_model(socket_path, payload):
@@ -13,12 +13,12 @@ async def submit_model(socket_path, payload):
         data = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
     except (ValueError, OverflowError):
         return {"status": "invalid", "message": "Les cotes doivent être des nombres finis."}
-    if len(data) > MAX_REQUEST_BYTES:
+    if len(data) > MAX_WIRE_BYTES:
         return {"status": "invalid", "message": "Demande trop longue."}
 
 
     async def exchange():
-        reader, writer = await asyncio.open_unix_connection(socket_path, limit=MAX_REQUEST_BYTES)
+        reader, writer = await asyncio.open_unix_connection(socket_path, limit=MAX_WIRE_BYTES)
         try:
             writer.write(data + b"\n")
             await writer.drain()

@@ -11,6 +11,8 @@ import stat
 from tempfile import TemporaryDirectory
 from time import time
 
+from .cad_script import SOURCE_NAME
+
 
 FORMATS = {"stl": "model.stl", "step": "model.step", "fcstd": "model.FCStd"}
 URL_PREFIX = "librechat-freecad-shares"
@@ -43,6 +45,11 @@ def publish(store, root, ttl_minutes, model_id, *, clock=time):
     ):
         return {"status": "unavailable", "message": "Modèle introuvable ou exports incomplets."}
 
+    files = dict(FORMATS)
+    source = model / SOURCE_NAME
+    if source.is_file() and not source.is_symlink():
+        files["python"] = SOURCE_NAME
+
     prune(root, now=clock())
     if sum(TOKEN.fullmatch(p.name) is not None for p in root.iterdir()) >= MAX_SHARES:
         return {"status": "unavailable", "message": "Trop de partages actifs. Réessayer après expiration."}
@@ -52,7 +59,7 @@ def publish(store, root, ttl_minutes, model_id, *, clock=time):
         # The outer staging directory remains 0700 until the bundle is renamed into place.
         staging = Path(tmp) / "bundle"
         staging.mkdir()
-        for name in FORMATS.values():
+        for name in files.values():
             target = staging / name
             shutil.copyfile(model / name, target)
             target.chmod(0o644)
@@ -67,7 +74,7 @@ def publish(store, root, ttl_minutes, model_id, *, clock=time):
         "expires_in_minutes": ttl_minutes,
         "downloads": {
             fmt: {"filename": name, "url": f"{URL_PREFIX}/{token}/{name}"}
-            for fmt, name in FORMATS.items()
+            for fmt, name in files.items()
         },
     }
 

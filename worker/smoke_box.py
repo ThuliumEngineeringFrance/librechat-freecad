@@ -10,17 +10,17 @@ import tempfile
 DIMS = (20, 15, 10)
 
 
-def check_bounds(bounds, dims, tolerance=1e-6):
+def check_bounds(bounds, dims, tolerance=1e-6, origin=(0, 0, 0)):
     actual = (bounds.XMin, bounds.YMin, bounds.ZMin, bounds.XLength, bounds.YLength, bounds.ZLength)
-    expected = (0, 0, 0, *dims)
+    expected = (*origin, *dims)
     if not all(math.isclose(a, b, abs_tol=tolerance) for a, b in zip(actual, expected)):
         raise RuntimeError(f"Dimensions inattendues : {actual}, attendu : {expected}")
 
 
-def check_solid(shape, dims, volume=None):
+def check_solid(shape, dims, volume=None, origin=(0, 0, 0)):
     if shape.isNull() or not shape.isValid() or len(shape.Solids) != 1:
         raise RuntimeError("Un solide valide est attendu")
-    check_bounds(shape.BoundBox, dims)
+    check_bounds(shape.BoundBox, dims, origin=origin)
     if volume is None:
         volume = math.prod(dims)
     if not math.isclose(shape.Volume, volume, rel_tol=1e-8):
@@ -77,9 +77,18 @@ def main():
     parser = argparse.ArgumentParser(description="Générer et vérifier des exports FreeCAD.")
     parser.add_argument("output", type=Path, help="Nouveau dossier de sortie (doit être absent)")
     parser.add_argument("--request", type=Path, help="Demande JSON ; par défaut, génère la boîte de démonstration")
+    parser.add_argument("--script", type=Path, help="Source CAO en syntaxe Python restreinte")
     args = parser.parse_args()
+    if args.script and args.request:
+        parser.error("Choisir --script ou --request, pas les deux.")
     try:
-        if args.request is None:
+        if args.script:
+            from .cad_script import MAX_SOURCE_BYTES, generate as generate_script, parse
+
+            with args.script.open("rb") as file:
+                steps = parse(file.read(MAX_SOURCE_BYTES + 1).decode("utf-8"))
+            publish_exports(args.output, lambda folder: generate_script(folder, steps))
+        elif args.request is None:
             publish_exports(args.output, generate)
         else:
             from functools import partial

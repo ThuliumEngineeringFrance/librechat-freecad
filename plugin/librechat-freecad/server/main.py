@@ -50,12 +50,31 @@ if worker_socket:
     if os.getenv("FREECAD_TEMPORARY_SHARES") == "1":
         @mcp.tool()
         async def share_model(model_id: str) -> dict:
-            """Publish temporary links for stored STL, STEP and FCStd without rebuilding.
+            """Publish temporary links for stored STL, STEP, FCStd and Python source if present.
 
             Anyone with the links can download. Call only on explicit download or sharing request.
             Use the exact model_id from generate_model; every call creates new links.
             """
             return await submit_model(worker_socket, model_id)
+
+    @mcp.tool()
+    async def build_cad_script(source: str, parent_model_id: str | None = None) -> dict:
+        """Build from 3,000 bytes of restricted Python syntax, not arbitrary Python.
+
+        In mm, write one unique name = operation(...) per line; last name must be result.
+        Operations: box(length,width,height), cylinder(diameter,height),
+        prism('xy'|'xz'|'yz', [(a,b), ...], length) extrudes along the remaining positive axis,
+        move(shape,dx,dy,dz), cut(shape,tool), fuse(shape,other). Shapes are prior names.
+        Use literal numbers, no imports, expressions, attributes, loops or other functions.
+        For a revision, read the old source then send the entire new source and parent_model_id.
+        """
+        return await submit_model(worker_socket, {"operation": "build_script", "source": source,
+                                                 "parent_model_id": parent_model_id})
+
+    @mcp.tool()
+    async def get_cad_script(model_id: str) -> dict:
+        """Read the exact CAD script for a model created with build_cad_script."""
+        return await submit_model(worker_socket, {"operation": "read_script", "model_id": model_id})
 
     @mcp.tool()
     async def generate_model(
