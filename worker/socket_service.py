@@ -162,7 +162,8 @@ def share_viewer(server, model_id):
         page = Path(tmp) / "viewer.html"
         js = Path(tmp) / "viewer.js"
         page.write_text(html + '<script src="./viewer.js"></script>' + footer, encoding="utf-8")
-        js.write_text(script, encoding="utf-8")
+        renderer = template.with_name('cad.min.js').read_text(encoding='utf-8')
+        js.write_text(script.replace('/* CAD_RENDERER */', renderer), encoding="utf-8")
         write_frame(Path(tmp), mesh, 1)
         files = {path.name: path for path in Path(tmp).iterdir()}
         result = publish_files(server.share_dir, 60, model_id, files, live=True)

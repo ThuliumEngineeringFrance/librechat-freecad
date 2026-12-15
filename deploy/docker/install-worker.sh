@@ -298,6 +298,7 @@ if systemctl is-active --quiet "$unit.service"; then sudo systemctl restart "$un
 # Replace files inside the mounted plugin directory, preserving the local manifest mode.
 install -m 0644 "$repo/plugin/librechat-freecad/server/main.py" \
     "$repo/plugin/librechat-freecad/server/worker_client.py" \
+    "$repo/plugin/librechat-freecad/server/cad.min.js" \
     "$repo/plugin/librechat-freecad/server/model-viewer.html" "$plugin/server/"
 install -m 0644 "$repo/plugin/librechat-freecad/skills/freecad-3d/SKILL.md" "$plugin/skills/freecad-3d/SKILL.md"
 manifest_tmp=$(mktemp "$plugin/.mcp.XXXXXX")

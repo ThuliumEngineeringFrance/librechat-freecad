@@ -6,18 +6,33 @@
 <title>Visualiseur FreeCAD</title>
 <style>
   body { margin: 8px; font: 14px system-ui; color: var(--color-text-primary, #172336); }
-  canvas { display: block; width: 100%; height: min(360px, 72vw); background: #eef3f8; touch-action: none; }
+  canvas { display: block; width: 100%; height: min(360px, 72vw); background: radial-gradient(ellipse at 45% 30%, #fff, #d6e2ed); touch-action: none; }
   .live body { max-width: 1200px; margin: 8px auto; padding: 0 8px; }
   .live canvas { height: max(180px, calc(100dvh - 165px)); cursor: grab; }
   html:not(.live) .online { display: none; }
-  button { padding: .45em .7em; cursor: pointer; }
+  button, select { font: inherit; background: #f5f8fb; color: #19374d; border: 1px solid #becfdf; border-radius: 6px; padding: .45em .7em; cursor: pointer; }
+  button:hover, select:hover { background: #e0efff; }
+  .stage { position: relative; overflow: hidden; border-radius: 10px; }
+  #cube { position: absolute; top: 32px; right: 32px; width: 42px; height: 42px; transform-style: preserve-3d; }
+  #cube button { position: absolute; inset: 0; backface-visibility: hidden; border-radius: 1px; font-size: 10px; padding: 0; transform: var(--side) translateZ(21px); }
+  #axes { position:absolute; bottom:6px; left:6px; pointer-events:none; font:bold 12px system-ui; }
   canvas:active { cursor: grabbing; }
   nav { display: flex; gap: .4em; flex-wrap: wrap; margin: .5em 0; }
   p { margin: .5em 0; }
 </style>
 <p id="status" role="status">En attente du maillage FreeCAD…</p>
-<canvas id="view" aria-label="Vue 3D interactive du modèle FreeCAD" tabindex="0"></canvas>
+<div class="stage">
+  <canvas id="view" aria-label="Vue 3D interactive du modèle FreeCAD" tabindex="0"></canvas>
+  <div id="cube" aria-label="Orientation"></div>
+  <svg id="axes" width="90" height="90" aria-hidden="true"></svg>
+</div>
 <nav aria-label="Commandes du visualiseur">
+  <select id="mode" aria-label="Rendu">
+    <option value="cad">Ombré avec arêtes</option><option value="shaded">Ombré</option>
+    <option value="wire">Filaire</option><option value="glass">Transparent</option>
+    <option value="metal">Métal satiné</option><option value="normals">Normales</option>
+  </select>
+  <select id="projection" aria-label="Projection"><option>Orthographique</option><option>Perspective</option></select>
   <button id="iso">Isométrique</button><button id="front">Face</button><button id="top">Dessus</button>
   <button id="in" aria-label="Zoom avant">+</button><button id="out" aria-label="Zoom arrière">−</button>
   <button id="right">Droite</button><button id="reset">Recentrer</button>
@@ -28,7 +43,17 @@
 <p>Glisser ou utiliser les flèches pour tourner. Molette ou boutons pour zoomer. Maj + glisser pour déplacer.</p>
 <script>
 'use strict';
-const canvas = document.querySelector('#view'), ctx = canvas.getContext('2d');
+/* CAD_RENDERER */
+const canvas = document.querySelector('#view');
+const gpu = window.FreeCADView?.create(canvas);
+const ctx = gpu ? null : canvas.getContext('2d');
+const mode = document.querySelector('#mode'), projection = document.querySelector('#projection');
+mode.onchange = projection.onchange = refresh;
+if (!gpu) {
+  mode.selectedIndex=1;
+  mode.options[1].textContent='Ombré · sans WebGL';
+  mode.disabled=projection.disabled=true;
+}
 const status = document.querySelector('#status');
 const send = message => parent.postMessage({jsonrpc:'2.0', ...message}, '*');
 const limit = 512 * 1024;
@@ -64,23 +89,51 @@ function decodeSTL(encoded) {
   return Array.from({length: coordinates.length/9}, (_,i) => coordinates.slice(i*9,i*9+9));
 }
 
+const cube = document.querySelector('#cube');
+const half = Math.PI/2;
+for (const [label,side,y,p] of [['Face','rotateY(0deg)',0,0],['Dos','rotateY(180deg)',Math.PI,0],
+    ['Droite','rotateY(90deg)',half,0],['Gauche','rotateY(-90deg)',-half,0],
+    ['Dessus','rotateX(90deg)',0,half],['Bas','rotateX(-90deg)',0,-half]]) {
+  const button=document.createElement('button');
+  button.textContent=label;
+  button.style.setProperty('--side',side);
+  button.onclick=()=>setView(y,p);
+  cube.append(button);
+}
+const axes=['X','Y','Z'].map((name,i)=>{
+  const svg=document.querySelector('#axes');
+  const line=document.createElementNS(svg.namespaceURI,'line'), text=document.createElementNS(svg.namespaceURI,'text');
+  const color=['#ae3544','#147050','#2157af'][i];
+  line.setAttribute('stroke',color); line.setAttribute('stroke-width',2);
+  line.setAttribute('x1',45); line.setAttribute('y1',45);
+  text.setAttribute('fill',color); text.textContent=name;
+  svg.append(line,text);
+  return (x,y)=>{
+    line.setAttribute('x2',45+27*x); line.setAttribute('y2',45+27*y);
+    text.setAttribute('x',41+35*x); text.setAttribute('y',49+35*y);
+  };
+});
 function draw() {
   frame = 0;
   const w = Math.min(canvas.clientWidth, 1200), h = canvas.clientHeight;
   if (!w || !h) return;
+  const c=Math.cos(yaw), s=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
+  cube.style.transform=`rotateX(${-pitch}rad) rotateY(${-yaw}rad)`;
+  axes[0](c,s*sp); axes[1](s,-c*sp); axes[2](0,-cp);
+  if (gpu) return gpu.draw(triangles,w,h,yaw,pitch,zoom,panX,panY,mode.value,projection.selectedIndex===1);
   if (canvas.width !== w || canvas.height !== h) { canvas.width=w; canvas.height=h; }
   ctx.clearRect(0,0,w,h);
-  const c=Math.cos(yaw), s=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
   const scale = Math.min(w,h)*0.75*zoom;
   function project(x,y,z) {
     const depth = x*s-y*c;
-    return [w/2+panX+scale*(x*c+y*s), h/2+panY-scale*(z*cp-depth*sp), depth*cp+z*sp];
+    return [w/2+panX+scale*(x*c+y*s), h/2+panY-scale*(z*cp-depth*sp), scale*(depth*cp+z*sp)];
   }
   const faces = triangles.map(t => {
     const a=project(...t.slice(0,3)), b=project(...t.slice(3,6)), c=project(...t.slice(6,9));
     const u=b.map((v,i)=>v-a[i]), v=c.map((n,i)=>n-a[i]);
     const nx=u[1]*v[2]-u[2]*v[1], ny=u[2]*v[0]-u[0]*v[2], nz=u[0]*v[1]-u[1]*v[0];
-    const shade=0.53+0.47*Math.abs(nx*0.3+ny*0.35+nz*0.887)/(Math.hypot(nx,ny,nz)||1);
+    const diffuse=Math.sign(nz)*(-nx*0.51-ny*0.7+nz*0.49)/(Math.hypot(nx,ny,nz)||1);
+    const shade=0.38+0.62*Math.max(0,diffuse);
     return {a,b,c,depth:a[2]+b[2]+c[2],shade};
   }).sort((a,b)=>a.depth-b.depth);
   for (const {a,b,c,shade} of faces) {
@@ -141,7 +194,7 @@ window.addEventListener('message',({source,data})=>{
   } else if (connected && data.method==='ui/notifications/tool-result') {
     showMesh(data.params?.isError ? null : data.params?._meta?.stl_base64);
   } else if (data.method==='ui/resource-teardown' && data.id!=null) {
-    resize.disconnect(); cancelAnimationFrame(frame); send({id:data.id,result:{}});
+    resize.disconnect(); cancelAnimationFrame(frame); gpu?.dispose(); send({id:data.id,result:{}});
   } else if (data.method==='ping' && data.id!=null) send({id:data.id,result:{}});
 });
 send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',

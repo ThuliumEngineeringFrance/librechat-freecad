@@ -67,7 +67,9 @@ if worker_socket:
 
     @mcp.resource(VIEWER_URI, mime_type="text/html;profile=mcp-app")
     def model_viewer() -> str:
-        return Path(__file__).with_name("model-viewer.html").read_text(encoding="utf-8")
+        template = Path(__file__).with_name("model-viewer.html")
+        renderer = template.with_name("cad.min.js").read_text(encoding="utf-8")
+        return template.read_text(encoding="utf-8").replace('/* CAD_RENDERER */', renderer)
 
     @mcp.tool(meta={"ui": {"resourceUri": VIEWER_URI, "visibility": ["model"]}})
     async def view_model_3d(model_id: str) -> CallToolResult:

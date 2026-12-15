@@ -255,6 +255,12 @@ Cliquer sur **Fenêtre dédiée** pour détacher la vue (si le navigateur autori
 
 La session dure 60 minutes à compter de sa création, indépendamment de la durée des téléchargements. Toute personne ayant le lien peut récupérer le maillage et ses révisions pendant ce délai. Fermer la fenêtre ne révoque pas le lien. L’expiration ne ferme pas une vue déjà chargée. Aucun lien n’est publié automatiquement à la génération. Seule une révision avec le `parent_model_id` courant avance la session ; une branche issue d’une ancienne version ne la modifie pas. Ouvrir à nouveau le lien existant plutôt que recréer une session : seule la dernière session créée pour cette version recevra les mises à jour.
 
+#### Rendu 3D et commandes
+
+La vue en ligne et la vue MCP Apps utilisent Three.js localement (WebGL 2). Le mode **Ombré avec arêtes** lisse les courbes et marque les ruptures à 30° ou plus. Utiliser **Ombré** pour masquer les arêtes, **Filaire** pour inspecter les triangles, **Transparent** pour voir l’intérieur, **Métal satiné** pour les reflets ou **Normales** pour vérifier l’orientation. Choisir la projection orthographique ou perspective et cliquer sur les faces du cube pour orienter la pièce. Sans WebGL 2, le mode de secours Canvas propose un ombrage simplifié et une projection orthographique. Ces réglages ne modifient pas le PNG automatique.
+
+Le fichier `plugin/librechat-freecad/server/cad.min.js` contient le moteur et la licence Three.js. Aucun CDN ni installation Node sur le serveur ne sont nécessaires. Pour reconstruire après modification de `viewer/cad.js`, exécuter `npm ci` puis `npm run build` depuis `viewer/` et inclure le fichier généré dans le déploiement.
+
 #### Ouvrir le visualiseur 3D dans LibreChat
 
 Dans [LibreChat v0.8.9](https://github.com/danny-avila/LibreChat/blob/v0.8.9/docs/mcp-apps.md), les MCP Apps sont désactivées par défaut. Dans `librechat.yaml`, ajouter `apps: true` à la section racine `mcpSettings` (sans dupliquer la section) :
