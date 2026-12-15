@@ -53,7 +53,7 @@ def publish(store, root, ttl_minutes, model_id, *, clock=time):
     return publish_files(root, ttl_minutes, model_id, {fmt: model / name for fmt, name in files.items()}, clock=clock)
 
 
-def publish_files(root, ttl_minutes, model_id, files, *, clock=time):
+def publish_files(root, ttl_minutes, model_id, files, *, clock=time, live=False):
     prune(root, now=clock())
     if sum(TOKEN.fullmatch(p.name) is not None for p in root.iterdir()) >= MAX_SHARES:
         return {"status": "unavailable", "message": "Trop de partages actifs. Réessayer après expiration."}
@@ -63,8 +63,14 @@ def publish_files(root, ttl_minutes, model_id, files, *, clock=time):
         # The outer staging directory remains 0700 until the bundle is renamed into place.
         staging = Path(tmp) / "bundle"
         staging.mkdir()
+        # Only mutate the nested directory: the token directory mtime is the expiry.
+        destination = staging
+        if live:
+            destination = staging / 'live'
+            destination.mkdir()
+            destination.chmod(0o755)
         for source in files.values():
-            target = staging / source.name
+            target = destination / source.name
             shutil.copyfile(source, target)
             target.chmod(0o644)
         staging.chmod(0o755)
@@ -77,7 +83,7 @@ def publish_files(root, ttl_minutes, model_id, files, *, clock=time):
         "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
         "expires_in_minutes": ttl_minutes,
         "downloads": {
-            fmt: {"filename": source.name, "url": f"{URL_PREFIX}/{token}/{source.name}"}
+            fmt: {"filename": source.name, "url": f"{URL_PREFIX}/{token}/{'live/' if live else ''}{source.name}"}
             for fmt, source in files.items()
         },
     }

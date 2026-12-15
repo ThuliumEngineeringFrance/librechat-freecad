@@ -11,11 +11,12 @@ import socketserver
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, time
 from uuid import uuid4
 
+
 from .parameters import FIELDS, load_request
-from .shares import FORMATS, MODEL_ID, publish, publish_files
+from .shares import FORMATS, MODEL_ID, TOKEN, publish, publish_files
 from .preview_renderer import PNG, VIEWS
 from .cad_script import SOURCE_NAME, parse
 from .sandbox_service import MAX_PREVIEW_BYTES, MAX_PYTHON_BYTES, PREVIEW_PREFIX, unpack_exports
@@ -145,6 +146,74 @@ def view_mesh(store, model_id):
     return {"status": "ready", "model_id": model_id, "stl_base64": b64encode(data).decode("ascii")}
 
 
+def share_viewer(server, model_id):
+    if server.share_dir is None:
+        return {"status": "unavailable", "message": "Le partage temporaire n’est pas activé."}
+    mesh = view_mesh(server.store, model_id)
+    if mesh["status"] != "ready":
+        return mesh
+    template = Path(__file__).resolve().parents[1] / "plugin/librechat-freecad/server/model-viewer.html"
+    html, sep, body = template.read_text(encoding="utf-8").partition("<script>")
+    script, end, footer = body.partition("</script>")
+    if not sep or not end:
+        return {"status": "unavailable", "message": "Modèle HTML du visualiseur incompatible."}
+    html = html.replace('<html lang="fr">', '<html lang="fr" class="live">')
+    with TemporaryDirectory(prefix=".viewer-", dir=server.store) as tmp:
+        page = Path(tmp) / "viewer.html"
+        js = Path(tmp) / "viewer.js"
+        page.write_text(html + '<script src="./viewer.js"></script>' + footer, encoding="utf-8")
+        js.write_text(script, encoding="utf-8")
+        write_frame(Path(tmp), mesh, 1)
+        files = {path.name: path for path in Path(tmp).iterdir()}
+        result = publish_files(server.share_dir, 60, model_id, files, live=True)
+    if result["status"] == "shared":
+        url = result.pop("downloads")["viewer.html"]["url"]
+        result["viewer_url"] = url
+        token = Path(url).parts[-3]
+        (server.store / model_id / '.viewer').write_text(token, encoding='ascii')
+    return result
+
+
+def write_frame(folder, mesh, revision):
+    # Publish data before the pointer. A reader never sees a partially written mesh.
+    name = f'mesh-{revision}.txt'
+    for filename, data in [(name, mesh['stl_base64']), ('manifest.json', json.dumps({'revision': revision}))]:
+        tmp = folder / (filename + '.tmp')
+        tmp.write_text(data, encoding='ascii')
+        tmp.chmod(0o644)
+        tmp.replace(folder / filename)
+    if revision > 1:
+        (folder / f'mesh-{revision-1}.txt').unlink(missing_ok=True)
+
+
+def sync_viewer(server, parent, result):
+    if not parent or server.share_dir is None or result['status'] != 'generated':
+        return result
+    binding = server.store / parent / '.viewer'
+    try:
+        if binding.is_symlink() or not binding.is_file():
+            return result
+        token = binding.read_text(encoding='ascii')
+        if not TOKEN.fullmatch(token):
+            return result
+        session = server.share_dir / token
+        folder = session / 'live'
+        if (session.is_symlink() or not session.is_dir() or session.stat().st_mtime <= time()
+                or folder.is_symlink() or not folder.is_dir()):
+            return result
+        manifest = json.loads((folder / 'manifest.json').read_text(encoding='ascii'))
+        mesh = view_mesh(server.store, result['model_id'])
+        if mesh['status'] == 'ready':
+            write_frame(folder, mesh, manifest['revision'] + 1)
+        else:
+            result['viewer_error'] = mesh['message']
+        # Only the current tip can advance this session, not a fork of an old revision.
+        binding.replace(server.store / result['model_id'] / '.viewer')
+    except (OSError, ValueError, KeyError, TypeError):
+        result['viewer_error'] = 'Synchronisation du visualiseur impossible.'
+    return result
+
+
 def preview_model(server, model_id, view, *, publish_link=True):
     if not isinstance(model_id, str) or not MODEL_ID.fullmatch(model_id) or not isinstance(view, str) or view not in VIEWS:
         return {"status": "invalid", "message": "Identifiant de modèle ou vue invalide."}
@@ -205,6 +274,8 @@ def dispatch(data, server):
         return publish(server.store, server.share_dir, server.ttl, payload)
     if isinstance(payload, dict) and "operation" in payload:
         operation = payload["operation"]
+        if operation == "share_viewer" and payload.keys() == {"operation", "model_id"}:
+            return share_viewer(server, payload["model_id"])
         if operation == "view_mesh" and payload.keys() == {"operation", "model_id"}:
             return view_mesh(server.store, payload["model_id"])
         if operation == "inline_preview" and payload.keys() == {"operation", "model_id"}:
@@ -228,9 +299,21 @@ def dispatch(data, server):
                 previous = read_script(server.store, parent)
                 if previous["status"] != "ready":
                     return previous
-            return process_request(data, server.store, build, source=payload["source"],
-                                   parent=parent, language=language)
+            result = process_request(data, server.store, build, source=payload["source"],
+                                     parent=parent, language=language)
+            return sync_viewer(server, parent, result)
         return {"status": "invalid", "message": "Opération de script invalide."}
+    if isinstance(payload, dict) and 'parent_model_id' in payload:
+        parent = payload.pop('parent_model_id')
+        if not isinstance(parent, str) or not MODEL_ID.fullmatch(parent):
+            return {'status': 'invalid', 'message': 'Identifiant parent invalide.'}
+        model = server.store / parent
+        if model.is_symlink() or not model.is_dir() or not (model / FORMATS['stl']).is_file():
+            return {'status': 'unavailable', 'message': 'Modèle parent indisponible.'}
+        result = process_request(json.dumps(payload).encode(), server.store, server.build, parent=parent)
+        if result['status'] == 'generated':
+            result['parent_model_id'] = parent
+        return sync_viewer(server, parent, result)
     return process_request(data, server.store, server.build)
 
 

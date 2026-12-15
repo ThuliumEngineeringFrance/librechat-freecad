@@ -84,6 +84,16 @@ if worker_socket:
 
     if os.getenv("FREECAD_TEMPORARY_SHARES") == "1":
         @mcp.tool()
+        async def share_viewer(model_id: str) -> dict:
+            """Open a stored model online in a browser via a temporary interactive 3D viewer link.
+
+            Only on an explicit live viewing request. Anyone with the link can retrieve the mesh
+            and subsequent revisions of this model for 60 minutes. Warn the user.
+            Return viewer_url as a Markdown link. No manual download or MCP Apps required.
+            """
+            return await submit_model(worker_socket, {"operation": "share_viewer", "model_id": model_id})
+
+        @mcp.tool()
         async def share_model(model_id: str) -> dict:
             """Publish temporary links for stored STL, STEP, FCStd and Python source if present.
 
@@ -142,14 +152,19 @@ if worker_socket:
         shape: Literal["box", "cylinder", "plate_with_holes"],
         units: Literal["mm", "cm", "in"],
         parameters: dict[str, StrictFloat | StrictInt],
+        parent_model_id: str | None = None,
     ) -> CallToolResult:
         """Generate private CAD exports. Ask for missing dimensions. Use share_model separately for downloads.
 
         box: length, width, height. cylinder: diameter, height.
         plate_with_holes: length, width, thickness, hole_diameter, edge_offset_x, edge_offset_y.
-        Pass only the parameters for the selected shape and use one unit for all dimensions.
+        Pass all parameters in one unit. For a revision only, pass the previous model ID as
+        parent_model_id. Active live viewers of that model will receive the new mesh.
         """
-        return await build_with_preview({"shape": shape, "units": units, "parameters": parameters})
+        payload = {"shape": shape, "units": units, "parameters": parameters}
+        if parent_model_id is not None:
+            payload["parent_model_id"] = parent_model_id
+        return await build_with_preview(payload)
 
 
 if __name__ == "__main__":

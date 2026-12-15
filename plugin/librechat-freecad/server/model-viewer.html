@@ -1,11 +1,17 @@
 <!doctype html>
 <html lang="fr">
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Visualiseur FreeCAD</title>
 <style>
   body { margin: 8px; font: 14px system-ui; color: var(--color-text-primary, #172336); }
   canvas { display: block; width: 100%; height: min(360px, 72vw); background: #eef3f8; touch-action: none; }
+  .live body { max-width: 1200px; margin: 8px auto; padding: 0 8px; }
+  .live canvas { height: max(180px, calc(100dvh - 165px)); cursor: grab; }
+  html:not(.live) .online { display: none; }
+  button { padding: .45em .7em; cursor: pointer; }
+  canvas:active { cursor: grabbing; }
   nav { display: flex; gap: .4em; flex-wrap: wrap; margin: .5em 0; }
   p { margin: .5em 0; }
 </style>
@@ -14,8 +20,12 @@
 <nav aria-label="Commandes du visualiseur">
   <button id="iso">Isométrique</button><button id="front">Face</button><button id="top">Dessus</button>
   <button id="in" aria-label="Zoom avant">+</button><button id="out" aria-label="Zoom arrière">−</button>
+  <button id="right">Droite</button><button id="reset">Recentrer</button>
+  <button class="online" id="sync" aria-pressed="true">Actualisation auto : oui</button>
+  <button class="online" id="popup">Fenêtre dédiée</button>
+  <button class="online" id="full">Plein écran</button>
 </nav>
-<p>Glisser ou utiliser les flèches pour tourner. Molette ou boutons pour zoomer.</p>
+<p>Glisser ou utiliser les flèches pour tourner. Molette ou boutons pour zoomer. Maj + glisser pour déplacer.</p>
 <script>
 'use strict';
 const canvas = document.querySelector('#view'), ctx = canvas.getContext('2d');
@@ -24,6 +34,7 @@ const send = message => parent.postMessage({jsonrpc:'2.0', ...message}, '*');
 const limit = 512 * 1024;
 let yaw = Math.PI/4, pitch = 0.55, zoom = 1, triangles = [], drag = null, frame = 0, connected = false;
 
+let panX = 0, panY = 0;
 function decodeSTL(encoded) {
   if (typeof encoded !== 'string' || encoded.length > 4 * Math.ceil(limit / 3)) throw Error('Maillage absent ou trop grand.');
   const raw = atob(encoded);
@@ -63,7 +74,7 @@ function draw() {
   const scale = Math.min(w,h)*0.75*zoom;
   function project(x,y,z) {
     const depth = x*s-y*c;
-    return [w/2+scale*(x*c+y*s), h/2-scale*(z*cp-depth*sp), depth*cp+z*sp];
+    return [w/2+panX+scale*(x*c+y*s), h/2+panY-scale*(z*cp-depth*sp), depth*cp+z*sp];
   }
   const faces = triangles.map(t => {
     const a=project(...t.slice(0,3)), b=project(...t.slice(3,6)), c=project(...t.slice(6,9));
@@ -80,7 +91,9 @@ function draw() {
   }
 }
 function refresh() { if (!frame) frame=requestAnimationFrame(draw); }
-function setView(y,p) { yaw=y; pitch=p; zoom=1; refresh(); }
+function setView(y,p) { yaw=y; pitch=p; zoom=1; panX=panY=0; refresh(); }
+document.querySelector('#right').onclick=()=>setView(Math.PI/2,0);
+document.querySelector('#reset').onclick=()=>setView(yaw,pitch);
 function magnify(f) { zoom=Math.max(0.25,Math.min(8,zoom*f)); refresh(); }
 document.querySelector('#iso').onclick=()=>setView(Math.PI/4,0.55);
 document.querySelector('#front').onclick=()=>setView(0,0);
@@ -90,8 +103,12 @@ document.querySelector('#out').onclick=()=>magnify(1/1.2);
 canvas.addEventListener('pointerdown',e=>{ drag=[e.clientX,e.clientY]; canvas.setPointerCapture(e.pointerId); });
 canvas.addEventListener('pointermove',e=>{
   if (!drag) return;
-  yaw+=(e.clientX-drag[0])*0.012;
-  pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,pitch+(e.clientY-drag[1])*0.012));
+  const dx=e.clientX-drag[0], dy=e.clientY-drag[1];
+  if (e.shiftKey) { panX+=dx; panY+=dy; }
+  else {
+    yaw+=dx*0.012;
+    pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,pitch+dy*0.012));
+  }
   drag=[e.clientX,e.clientY]; refresh();
 });
 for (const type of ['pointerup','pointercancel','lostpointercapture']) canvas.addEventListener(type,()=>{drag=null;});
@@ -107,6 +124,14 @@ const resize = new ResizeObserver(()=>{
   if (connected) send({method:'ui/notifications/size-changed',params:{height:document.body.scrollHeight+16}});
 });
 resize.observe(document.body);
+function showMesh(encoded) {
+  try {
+    triangles=decodeSTL(encoded);
+    status.textContent=`${triangles.length.toLocaleString('fr-FR')} triangles · contrôle visuel`;
+  } catch (error) {status.textContent=error.message; triangles=[];}
+  refresh();
+}
+function initializeHost() {
 window.addEventListener('message',({source,data})=>{
   if (source!==parent || data?.jsonrpc!=='2.0') return;
   if (!connected && data.id===1 && !data.method) {
@@ -114,18 +139,54 @@ window.addEventListener('message',({source,data})=>{
     connected=true; send({method:'ui/notifications/initialized'});
     send({method:'ui/notifications/size-changed',params:{height:document.body.scrollHeight+16}});
   } else if (connected && data.method==='ui/notifications/tool-result') {
-    try {
-      const result=data.params;
-      if (result?.isError) throw Error('Le modèle n’a pas pu être chargé.');
-      triangles=decodeSTL(result?._meta?.stl_base64);
-      status.textContent=`${triangles.length.toLocaleString('fr-FR')} triangles · contrôle visuel`;
-      refresh();
-    } catch (error) {status.textContent=error.message; triangles=[]; refresh();}
+    showMesh(data.params?.isError ? null : data.params?._meta?.stl_base64);
   } else if (data.method==='ui/resource-teardown' && data.id!=null) {
     resize.disconnect(); cancelAnimationFrame(frame); send({id:data.id,result:{}});
   } else if (data.method==='ping' && data.id!=null) send({id:data.id,result:{}});
 });
 send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',
   appInfo:{name:'Visualiseur FreeCAD',version:'0.1.0'},appCapabilities:{availableDisplayModes:['inline']}}});
+}
+function startLive() {
+  const sync=document.querySelector('#sync'), popup=document.querySelector('#popup');
+  let revision=0, enabled=true, busy=false;
+  const report=label=>{ status.textContent=`${label} · ${triangles.length} triangles · vue ${revision}`; };
+  async function load(path) {
+    const response=await fetch(path,{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(8000)});
+    if (!response.ok) throw Error('Vue indisponible');
+    return response;
+  }
+  async function poll() {
+    if (!enabled || busy || document.hidden) return;
+    busy=true;
+    try {
+      const next=(await (await load('./manifest.json')).json()).revision;
+      if (!Number.isSafeInteger(next) || next<1) throw Error('Version invalide');
+      if (next>revision) {
+        const encoded=await (await load(`./mesh-${next}.txt`)).text();
+        if (!enabled) return;
+        triangles=decodeSTL(encoded);
+        revision=next;
+        refresh();
+      }
+      if (enabled) report('Synchronisé');
+    } catch {
+      if (enabled) report('Session expirée ou connexion interrompue');
+    } finally { busy=false; }
+  }
+  sync.onclick=()=>{
+    enabled=!enabled;
+    sync.setAttribute('aria-pressed',String(enabled));
+    sync.textContent='Actualisation auto : '+(enabled?'oui':'non');
+    if (enabled) poll(); else report('En pause');
+  };
+  popup.onclick=()=>window.open(location.href,'_blank','popup,noopener,noreferrer,width=960,height=760');
+  document.querySelector('#full').onclick=()=>document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  document.addEventListener('visibilitychange',poll);
+  setInterval(poll,2000);
+  poll();
+}
+if (document.documentElement.classList.contains('live')) startLive();
+else initializeHost();
 </script>
 </html>

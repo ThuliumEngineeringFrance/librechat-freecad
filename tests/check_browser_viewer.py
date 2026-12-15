@@ -3,6 +3,12 @@
 from base64 import b64encode
 from pathlib import Path
 from struct import pack
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 from playwright.sync_api import sync_playwright
 
@@ -44,8 +50,60 @@ def check(page):
         frame.wait_for_function(f'prev => ({pixels})() === prev', arg=blank)
 
 
+def check_online(page):
+    sys.path.insert(0, str(VIEWER.parents[3]))
+    from worker.socket_service import share_viewer, sync_viewer
+
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        public = root / 'public'
+        worker = SimpleNamespace(store=root, share_dir=public / 'librechat-freecad-shares', ttl=10)
+        worker.share_dir.mkdir(parents=True)
+        model = root / ('model-' + 'a' * 32)
+        model.mkdir()
+        (model / 'model.stl').write_bytes(b'solid test\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendsolid test')
+        result = share_viewer(worker, model.name)
+        page.set_default_timeout(5000)
+        downloads = []
+        page.on('download', downloads.append)
+        handler = partial(SimpleHTTPRequestHandler, directory=str(public))
+        with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/{result['viewer_url']}"
+                assert page.goto(url).ok
+                page.get_by_text('Synchronisé').wait_for()
+                page.wait_for_function("document.querySelector('canvas').getContext('2d').getImageData(0,0,1200,360).data.some(v => v)")
+                initial = page.locator('#view').evaluate('el => el.toDataURL()')
+                page.locator('#in').click()
+                page.wait_for_function("prev => document.querySelector('canvas').toDataURL() !== prev", arg=initial)
+                page.locator('#sync').click()
+                child = root / ('model-' + 'b' * 32)
+                child.mkdir()
+                (child / 'model.stl').write_bytes((model / 'model.stl').read_bytes().replace(b'1 0 0', b'2 0 0'))
+                sync_viewer(worker, model.name, {'status': 'generated', 'model_id': child.name})
+                page.get_by_text('En pause').wait_for()
+                page.locator('#sync').click()
+                page.get_by_text('vue 2').wait_for()
+                assert page.evaluate('zoom') == 1.2
+                with page.expect_popup() as popup:
+                    page.locator('#popup').click()
+                popup.value.get_by_text('vue 2').wait_for()
+                next_model = root / ('model-' + 'c' * 32)
+                next_model.mkdir()
+                (next_model / 'model.stl').write_bytes((model / 'model.stl').read_bytes())
+                sync_viewer(worker, child.name, {'status': 'generated', 'model_id': next_model.name})
+                popup.value.get_by_text('vue 3').wait_for(timeout=6000)
+                popup.value.close()
+            finally:
+                server.shutdown()
+        assert not downloads
+
+
+
 if __name__ == '__main__':
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         check(browser.new_page())
+        check_online(browser.new_page())
         browser.close()

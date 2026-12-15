@@ -1,7 +1,13 @@
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+
+from base64 import b64encode
+
+from worker.socket_service import dispatch, MAX_VIEW_STL_BYTES
 
 from worker.shares import FORMATS, prune, publish
 
@@ -19,6 +25,57 @@ class ShareTest(unittest.TestCase):
         for fmt, name in FORMATS.items():
             (self.model / name).write_text(fmt, encoding="utf-8")
         (self.model / "private.json").touch()
+
+    def test_viewer_only_shares_page_with_encoded_mesh_and_static_script(self):
+        server = SimpleNamespace(store=self.store, share_dir=None, ttl=10)
+        request = '{"operation":"share_viewer","model_id":"%s"}' % self.model.name
+        self.assertEqual(dispatch(request, server)['status'], 'unavailable')
+        server.share_dir = self.public
+        mesh = self.model / FORMATS['stl']
+        mesh.write_bytes(bytes(MAX_VIEW_STL_BYTES + 1))
+        self.assertEqual(dispatch(request, server)['status'], 'unavailable')
+        self.assertEqual(list(self.public.iterdir()), [])
+        data = b'</script><script>unexpected()</script>'
+        mesh.write_bytes(data)
+        result = dispatch(request, server)
+        self.assertNotIn('downloads', result)
+        folder, = self.public.iterdir()
+        self.assertEqual(result['viewer_url'], f'librechat-freecad-shares/{folder.name}/live/viewer.html')
+        self.assertEqual(result['expires_in_minutes'], 60)
+        live = folder / 'live'
+        self.assertEqual({p.name for p in live.iterdir()}, {'viewer.html', 'viewer.js', 'manifest.json', 'mesh-1.txt'})
+        self.assertNotIn(data, (live / 'viewer.html').read_bytes())
+        self.assertNotIn(data, (live / 'viewer.js').read_bytes())
+        self.assertEqual((live / 'mesh-1.txt').read_bytes(), b64encode(data))
+        prune(self.public, now=result['expires_in_minutes'] * 60 + folder.stat().st_mtime)
+        self.assertFalse(folder.exists())
+
+    def test_live_session_follows_only_current_parent_until_expiry(self):
+        def build(request, output):
+            output.mkdir()
+            for name in FORMATS.values():
+                (output / name).write_bytes(b'new mesh')
+
+        server = SimpleNamespace(store=self.store, share_dir=self.public, ttl=10, build=build)
+        dispatch(json.dumps({'operation': 'share_viewer', 'model_id': self.model.name}), server)
+        folder, = self.public.iterdir()
+        expiry = folder.stat().st_mtime
+        manifest = folder / 'live/manifest.json'
+        payload = {'shape': 'box', 'units': 'mm', 'parameters': {'length': 10, 'width': 20, 'height': 5}}
+        dispatch(json.dumps(payload).encode(), server)
+        self.assertEqual(json.loads(manifest.read_text())['revision'], 1)
+        payload['parent_model_id'] = self.model.name
+        child = dispatch(json.dumps(payload), server)
+        self.assertEqual(child['status'], 'generated', child)
+        self.assertEqual(json.loads(manifest.read_text())['revision'], 2)
+        self.assertEqual(folder.stat().st_mtime, expiry)
+        self.assertFalse((folder / 'live/mesh-1.txt').exists())
+        dispatch(json.dumps(payload), server)
+        self.assertEqual(json.loads(manifest.read_text())['revision'], 2)
+        os.utime(folder, (1000, 1000))
+        payload['parent_model_id'] = child['model_id']
+        self.assertEqual(dispatch(json.dumps(payload), server)['status'], 'generated')
+        self.assertEqual(json.loads(manifest.read_text())['revision'], 2)
 
     def test_expire_and_republish_without_regeneration(self):
         first = publish(self.store, self.public, 10, self.model.name, clock=lambda: 1000)

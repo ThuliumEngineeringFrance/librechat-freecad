@@ -247,6 +247,14 @@ Chaque tâche tourne sous une identité systemd dynamique, dans Bubblewrap, avec
 
 Pour une instance qui ne doit pas accepter les scripts Python ou un hôte sans Bubblewrap compatible, relancer l’installateur avec `FREECAD_ENABLE_PYTHON_SANDBOX=0`. L’outil est alors masqué et son service désactivé ; les créations paramétriques et le langage restreint restent disponibles. Si un prétest échoue, l’installateur s’arrête : aucun repli vers une exécution Python sans sandbox.
 
+#### Voir le modèle en ligne dans le navigateur
+
+Avec le partage temporaire activé, ajouter `share_viewer` à l’agent et demander « Montre cette pièce en 3D en ligne ». Cliquer sur **Voir en 3D** pour tourner et zoomer directement dans le navigateur, sans enregistrer de fichier, sans MCP Apps, CDN, port ou proxy supplémentaire. La page s’ouvre séparément de la conversation.
+
+Cliquer sur **Fenêtre dédiée** pour détacher la vue (si le navigateur autorise les fenêtres), ou **Plein écran**. Maj + glisser déplace la caméra. La page visible vérifie `manifest.json` toutes les deux secondes et récupère le maillage uniquement en cas de changement (STL de 512 Kio maximum avant encodage). L’orientation, le zoom et le déplacement sont conservés. Le bouton d’actualisation suspend uniquement la consultation locale.
+
+La session dure 60 minutes à compter de sa création, indépendamment de la durée des téléchargements. Toute personne ayant le lien peut récupérer le maillage et ses révisions pendant ce délai. Fermer la fenêtre ne révoque pas le lien. L’expiration ne ferme pas une vue déjà chargée. Aucun lien n’est publié automatiquement à la génération. Seule une révision avec le `parent_model_id` courant avance la session ; une branche issue d’une ancienne version ne la modifie pas. Ouvrir à nouveau le lien existant plutôt que recréer une session : seule la dernière session créée pour cette version recevra les mises à jour.
+
 #### Ouvrir le visualiseur 3D dans LibreChat
 
 Dans [LibreChat v0.8.9](https://github.com/danny-avila/LibreChat/blob/v0.8.9/docs/mcp-apps.md), les MCP Apps sont désactivées par défaut. Dans `librechat.yaml`, ajouter `apps: true` à la section racine `mcpSettings` (sans dupliquer la section) :

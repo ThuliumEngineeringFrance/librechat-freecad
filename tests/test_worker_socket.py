@@ -75,7 +75,7 @@ class WorkerSocketTest(unittest.TestCase):
                     self.assertEqual(resource.mimeType, "text/html;profile=mcp-app")
                     self.assertIn("ui/initialize", resource.text)
                     if sharing:
-                        expected_tools.add("share_model")
+                        expected_tools.update({"share_model", "share_viewer"})
                     self.assertEqual({tool.name for tool in tools.tools}, expected_tools)
                     invalid = await session.call_tool("generate_model", PAYLOAD | {"parameters": {"diameter": 2}})
                     self.assertFalse(invalid.isError, invalid)

@@ -324,5 +324,6 @@ socket.on("timeout", () => socket.destroy(new Error("FreeCAD worker timeout")));
 ' "$socket"
 printf '%s\n' 'Worker connecté. Ajouter generate_model dans l’Agent Builder. Les originaux restent privés sur l’hôte.'
 if [ "$share_ttl" -gt 0 ]; then
+    printf '%s\n' 'Ajouter share_viewer pour la vue 3D synchronisée (lien public de 60 min, révisions incluses).'
     printf 'Ajouter aussi share_model. Copies publiques par lien pendant environ %s min.\n' "$share_ttl"
 fi
