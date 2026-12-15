@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!worker/
+!worker/*.py
+!plugin/
+!plugin/librechat-freecad/
+!plugin/librechat-freecad/server/
+!plugin/librechat-freecad/server/*.py
+!plugin/librechat-freecad/server/requirements.txt
+**/__pycache__

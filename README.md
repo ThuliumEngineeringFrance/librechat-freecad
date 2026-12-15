@@ -1,1 +1,154 @@
-tt
+# LibreChat FreeCAD
+
+**Phase 0 — boîte de démonstration fixe (20 × 15 × 10 mm).** L’agent donne accès depuis le chat à trois téléchargements, sans envoyer les fichiers au modèle : **STL** pour le trancheur (le format n’encode pas les unités ; importer en millimètres), **STEP** pour l’échange CAO et **FCStd** pour l’édition paramétrique dans FreeCAD. Il ne s’agit pas de pièces jointes natives LibreChat. La génération de pièces à la demande et les téléchargements privés restent hors de ce premier lot.
+
+## Installation native dans LibreChat, sans Docker ni nouveau proxy
+
+Pour une installation LibreChat native qui prend en charge les [Agent Plugins](https://www.librechat.ai/docs/configuration/agent_plugins) (chargement présent dans `v0.8.9`). Exécuter la commande depuis la racine du LibreChat déjà compilé, avec le compte qui le fait tourner et peut écrire dans ses dossiers. Sur Debian, installer `git`, `python3` (3.10+) et `python3-venv` s’ils ne sont pas déjà présents.
+
+Après publication de l’installateur dans le dépôt, remplacer `PROPRIETAIRE` par le propriétaire GitHub :
+
+```sh
+(set -e; tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT; git clone --depth 1 https://github.com/PROPRIETAIRE/librechat-freecad.git "$tmp"; sh "$tmp/deploy/native/install-plugin.sh")
+```
+
+Depuis un clone du plugin, `sh deploy/native/install-plugin.sh /chemin/vers/LibreChat` installe le même paquet. L’installateur utilise `./plugin` par défaut. Si LibreChat utilise un `DEPLOYMENT_PLUGINS_DIR` personnalisé, transmettre la même variable à la commande. Le script ne modifie ni `librechat.yaml`, ni le proxy et n’installe pas FreeCAD.
+
+Redémarrer LibreChat avec la méthode habituelle. Dans l’Agent Builder, ajouter `freecad3d` → `get_demo_downloads` et la Skill `freecad-3d`, puis demander : « Donne-moi le lien de téléchargement de la boîte FreeCAD de démonstration. » Le lien dans le chat ouvre une page sur le même site avec les boutons **STL**, **STEP** et **FCStd**. La page et les trois fichiers sont publics : ne jamais mettre de fichiers privés dans `client/dist/librechat-freecad-demo/`. Relancer l’installateur après une mise à jour ou une recompilation qui efface `client/dist`.
+
+Le serveur MCP utilise `stdio`, sans port ni URL à renseigner. Les fichiers sont servis par le serveur statique déjà intégré à LibreChat, pas par `127.0.0.1` côté navigateur. Ce mode ne dépend pas des MCP Apps : sur `v0.8.9`, leur iframe n’autorise pas les téléchargements directs et l’activation de leur sandbox demande une origine distincte.
+
+## Repli : service HTTP séparé sur un VPS Linux, sans Docker
+
+Prérequis : Linux avec `systemd`, Git, Python 3.10+ avec `venv`, OpenSSL et un reverse proxy HTTPS. Si LibreChat et le service MCP tournent sur le même VPS, réutiliser le domaine de LibreChat sous le préfixe `/freecad` ; aucun sous-domaine supplémentaire n’est nécessaire. Sur Debian/Ubuntu, `sudo apt install git python3 python3-venv openssl curl` installe les prérequis. **Ni Docker ni FreeCAD ne sont nécessaires** : les trois exports sont fournis dans `deploy/native/demo/`.
+
+1. **Installer depuis GitHub en une commande**, avec un compte Linux non-root. Remplacer `PROPRIETAIRE` par le propriétaire du dépôt indiqué par **Code → HTTPS** sur GitHub, et `chat.example.com` par le domaine de LibreChat. Garder `/freecad`, sans ajouter `/mcp` :
+
+   ```sh
+   (set -e; tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT; git clone --depth 1 https://github.com/PROPRIETAIRE/librechat-freecad.git "$tmp"; FREECAD_PUBLIC_URL=https://chat.example.com/freecad sh "$tmp/deploy/native/install.sh" --start)
+   ```
+
+   La commande utilise la branche par défaut de GitHub et supprime le clone temporaire. Elle installe et démarre le service `systemd` utilisateur. Relancer la même commande met à jour le service sans écraser `~/.config/librechat-freecad/service.env`, qui contient le domaine et la clé MCP. Ne pas partager cette clé. Si tu passes d’un sous-domaine à `/freecad`, modifie `FREECAD_PUBLIC_URL` dans ce fichier avant de redémarrer : la réinstallation ne change pas une configuration existante. Depuis un clone existant, `FREECAD_PUBLIC_URL=https://chat.example.com/freecad sh deploy/native/install.sh --start` fait la même installation sans recloner.
+
+2. Vérifier que `curl -fsS http://127.0.0.1:8000/freecad/healthz` répond `ok`. En cas d’erreur, consulter `journalctl --user -u librechat-freecad.service -n 50`. Pour que le service reste actif après déconnexion et démarre au redémarrage du VPS, exécuter `sudo loginctl enable-linger "$(id -un)"`. Après un changement de configuration, lancer `systemctl --user restart librechat-freecad.service`.
+
+3. Dans le bloc HTTPS existant de LibreChat, ajouter une règle pour `/freecad/*`. Exemple avec Caddy, **sans** `handle_path` (le service attend le préfixe) :
+
+   ```caddyfile
+   handle /freecad/* {
+       reverse_proxy 127.0.0.1:8000
+   }
+   ```
+
+   Conserver la route de LibreChat pour les autres chemins. Le proxy doit être sur le même hôte que le service et conserver le chemin, `Host` et `Authorization`. Vérifier que `https://chat.example.com/freecad/healthz` répond `ok`. Ne pas exposer le port `8000` : `127.0.0.1` est la cible du proxy, pas l’adresse de téléchargement à donner au navigateur. Si le port est occupé, ajouter `FREECAD_BIND_PORT=8766` à `service.env`, relancer le service et adapter la cible du proxy et l’URL de vérification locale. Un sous-domaine dédié reste possible en configurant `FREECAD_PUBLIC_URL` sans préfixe et en routant tout ce sous-domaine vers le service.
+
+4. Dans LibreChat : **MCP Settings → Add MCP**, nom `FreeCAD Demo`, transport **Streamable HTTPS**, URL `https://chat.example.com/freecad/mcp`, authentification **API Key → Bearer** et clé générée à l’étape 1. Si ton instance ne permet pas l’ajout par l’interface, suivre la section `librechat.yaml` ci-dessous.
+5. Dans l’Agent Builder, ajouter `get_demo_downloads` et demander : « Donne-moi les liens STL, STEP et FCStd de la boîte de démonstration. » Cliquer sur chaque lien pour vérifier le téléchargement. La Skill du dépôt n’est pas nécessaire pour ce mode.
+
+La clé protège les appels MCP, mais pas les trois fichiers de démonstration, qui sont publics. Ce service ne génère pas encore de pièce à la demande et ne doit pas héberger de fichiers privés.
+
+### Si l’ajout MCP n’est pas disponible dans l’interface
+
+Fusionner cette entrée dans le `librechat.yaml` existant, fournir la même valeur `FREECAD_MCP_TOKEN` à l’environnement du service LibreChat (pas seulement à celui de FreeCAD), puis redémarrer LibreChat :
+
+```yaml
+mcpServers:
+  freecad3d:
+    type: streamable-http
+    url: https://chat.example.com/freecad/mcp
+    requiresOAuth: false
+    apiKey:
+      source: admin
+      authorization_type: bearer
+      key: '${FREECAD_MCP_TOKEN}'
+```
+
+Si LibreChat applique une liste de domaines MCP autorisés, y ajouter le domaine choisi. Ne pas désactiver les contrôles réseau globalement.
+
+## Alternative : installation avec Docker Compose
+
+Prérequis : VPS Linux `x86_64` avec Docker et le plugin Compose, dépôt à jour, et un sous-domaine HTTPS dédié (par exemple `cad.example.com`) pointant vers le VPS. Aucune modification de l’image LibreChat n’est requise. Le premier build télécharge FreeCAD pour générer et relire les trois exports ; l’image qui tourne ensuite ne contient pas FreeCAD.
+
+1. Dans le dossier du dépôt sur le VPS :
+
+   ```sh
+   cp -n .env.example .env
+   chmod 600 .env
+   openssl rand -hex 32
+   ```
+
+   Dans `.env`, renseigner `FREECAD_PUBLIC_URL` avec ton origine HTTPS (sans chemin) et `FREECAD_MCP_TOKEN` avec la valeur générée. Ne pas committer ce fichier ni coller la clé dans le chat.
+
+2. Construire et démarrer le service :
+
+   ```sh
+   docker compose up -d --build --wait
+   curl -fsS http://127.0.0.1:8765/healthz
+   ```
+
+3. Dans le reverse proxy qui termine TLS, router le sous-domaine vers `127.0.0.1:8765` et conserver le nom d’hôte et l’en-tête `Authorization`. Exemple **si Caddy tourne directement sur le VPS**, à ajouter à sa configuration existante après avoir remplacé le domaine :
+
+   ```caddyfile
+   cad.example.com {
+       reverse_proxy 127.0.0.1:8765
+   }
+   ```
+
+   Si le proxy est lui-même en conteneur, son `127.0.0.1` n’est pas celui du VPS. Mets le proxy et `freecad-demo` sur un réseau Docker commun et utilise `freecad-demo:8000` comme cible, sans publier le port sur Internet. Vérifie ensuite `https://cad.example.com/healthz` (`ok` attendu) et `/mcp` sans clé (`401` attendu).
+
+4. Enregistrer le serveur MCP à `https://cad.example.com/mcp` (adapter le domaine) et ajouter l’outil à l’agent comme aux étapes 4 et 5 de l’installation native.
+5. Dans l’Agent Builder, ajouter `get_demo_downloads` et demander : « Donne-moi les liens STL, STEP et FCStd de la boîte de démonstration. » La Skill du dépôt est facultative pour ce mode. Cliquer sur chaque lien pour vérifier le téléchargement.
+
+**Limite de cette démo VPS :** la clé protège les appels MCP, mais les trois fichiers fixes de démonstration sont publics. Ce service ne génère pas de pièce à la demande et ne doit jamais héberger de fichiers privés. Pour arrêter la démo : `docker compose down` depuis le dossier du dépôt.
+
+## Développement local : générer et vérifier les exports sous Linux
+
+Utiliser un Python capable d’importer `FreeCAD`, `Part`, `Mesh` et `MeshPart`. Le test a été exécuté sous Ubuntu WSL avec FreeCAD 26.3 et Python 3.12 depuis conda-forge. Depuis la racine du dépôt, dans un shell Linux où `micromamba activate` est configuré :
+
+```sh
+micromamba create -n librechat-cad --override-channels -c conda-forge python=3.12 freecad=26.3
+micromamba activate librechat-cad
+env -u DISPLAY -u WAYLAND_DISPLAY PYTHONPATH="$CONDA_PREFIX/lib" \
+  python -m worker demo-data/demo
+```
+
+Le paquet conda-forge Linux place `FreeCAD.so` dans `lib/`, d’où le `PYTHONPATH` explicite. Charger `worker.smoke_box` comme module évite la réinitialisation des noms globaux de `__main__` observée au premier import de FreeCAD dans ce runtime.
+
+Le script n’importe pas `FreeCADGui`. Il relit les trois fichiers, vérifie les dimensions, le solide STEP et la fermeture du STL. Il modifie également une cote après réouverture du FCStd et vérifie le recalcul sans modifier le fichier d’origine. Le dossier de sortie ne doit pas exister ; il n’est publié qu’après validation des exports.
+
+## Développement local : activer manuellement le plugin `stdio` avec un serveur de fichiers de test
+
+1. Installer `plugin/librechat-freecad` comme enfant immédiat de `DEPLOYMENT_PLUGINS_DIR` (par défaut `./plugin` **dans LibreChat**). En conteneur, monter le paquet en lecture seule et fournir `python3` et les dépendances de `server/requirements.txt` **dans le conteneur API**, dans l’environnement utilisé par `python3`. FreeCAD n’y est pas nécessaire. Sur une version sans Agent Plugins, déclarer `freecad3d` en `stdio` dans `librechat.yaml` avec le chemin vers `server/main.py` et `FREECAD_PLUGIN_DATA` pointant vers le dossier parent de `demo/`, puis reprendre les instructions de la Skill dans l’agent.
+2. Copier le dossier généré `demo-data/demo` dans `<DEPLOYMENT_PLUGIN_DATA_DIR>/librechat-freecad/` (base par défaut : `./data/plugins` dans LibreChat). En conteneur, rendre le même dossier lisible via le volume de données. Le paquet ne stocke pas les exports.
+3. Sur **la machine où tourne le navigateur**, démarrer le serveur suivant avec le dossier `demo/` généré (ou sa copie locale). Les deux dossiers contiennent les mêmes trois fichiers : le MCP vérifie leur présence dans son volume, et le navigateur contacte le serveur local pour les récupérer.
+
+   ```sh
+   python3 plugin/librechat-freecad/server/serve_demo.py demo-data/demo
+   ```
+
+4. Redémarrer LibreChat et vérifier les logs de chargement. Dans l’Agent Builder, ajouter `freecad3d` → `get_demo_downloads`, activer la Skill `freecad-3d` et sélectionner un modèle compatible avec les appels d’outils. Demander : « Donne-moi les trois liens de téléchargement de la boîte FreeCAD de démonstration. » Cliquer sur chaque lien et vérifier le nom du fichier résultant.
+
+**Démo locale uniquement :** `http://127.0.0.1:8765` désigne la machine du navigateur, pas le VPS ni le conteneur LibreChat. Utiliser cette démo avec un LibreChat local en HTTP ; les politiques d’un navigateur ou d’un déploiement HTTPS peuvent bloquer ces téléchargements. Le serveur n’a pas d’authentification et ne doit pas être publié ni servir des fichiers utilisateur. Le déploiement réel devra fournir des liens HTTPS et vérifier l’autorisation sur chaque téléchargement.
+
+## Tests automatisés sans FreeCAD
+
+Dans un environnement Python isolé :
+
+```sh
+python -m pip install -r plugin/librechat-freecad/server/requirements.txt
+python -m unittest discover -s tests -v
+```
+
+Ces tests vérifient la découverte et l’appel de l’outil via MCP `stdio`, le lien vers la page statique, l’absence de liens lorsque les fichiers sont incomplets et les réponses du service HTTP de repli. Ils ne valident pas la géométrie ni le rendu dans une instance LibreChat réelle.
+
+### Vérifier les téléchargements dans Chromium
+
+```sh
+python -m pip install playwright
+python -m playwright install chromium --only-shell
+python tests/check_browser_downloads.py
+```
+
+Le test ouvre le lien relatif depuis une page qui imite le lien du chat, puis télécharge les trois fichiers et compare leurs octets aux exports du dépôt. Il couvre un site à la racine et un site sous `/chat/`. Pour valider l’intégration complète, répéter le parcours depuis une vraie conversation LibreChat après installation et redémarrage.
+
+Voir la [spécification](Specification-plugin-LibreChat-FreeCAD.md) pour le MVP complet.

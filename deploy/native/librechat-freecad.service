@@ -1,0 +1,15 @@
+[Unit]
+Description=LibreChat FreeCAD demo (MCP)
+
+[Service]
+WorkingDirectory=%h/.local/share/librechat-freecad/server
+EnvironmentFile=%h/.config/librechat-freecad/service.env
+Environment=FREECAD_PLUGIN_DATA=%h/.local/share/librechat-freecad/data
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/.local/share/librechat-freecad/venv/bin/python remote.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
