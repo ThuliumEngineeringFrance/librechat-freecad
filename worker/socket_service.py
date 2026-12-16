@@ -19,7 +19,8 @@ from .drawing import DIMENSIONS, FRAMES
 from .parameters import FIELDS, load_request
 from .shares import FORMATS, MODEL_ID, TOKEN, URL_PREFIX, publish, publish_files
 from .preview_renderer import PNG, VIEWS
-from .cad_script import SOURCE_NAME, parse
+from .cad_script import SOURCE_NAME, ParseError, parse
+from .errors import BuildError
 from .sandbox_service import MAX_PREVIEW_BYTES, MAX_PYTHON_BYTES, PREVIEW_PREFIX, unpack_exports
 from .sandbox_runner import HEADER
 
@@ -47,6 +48,12 @@ def process_request(data, store, build, *, source=None, parent=None, language="c
                 else:
                     parse(source)
                 request_file.write_bytes(encoded)
+        except ParseError as exc:
+            result = dict(status="invalid", code="CAD_SCRIPT", stage="parse", message=str(exc),
+                          hint="Corriger le script CAO avant de relancer la génération.")
+            if exc.line:
+                result["line"] = exc.line
+            return result
         except ValueError as exc:
             return {"status": "invalid", "message": str(exc)}
         if sum(1 for path in store.iterdir() if path.name.startswith("model-")) >= MAX_MODELS:
@@ -57,18 +64,23 @@ def process_request(data, store, build, *, source=None, parent=None, language="c
             build(request_file, output)
             sizes = [output.joinpath(name).stat().st_size for name in FORMATS.values()]
             if not all(sizes) or sum(sizes) > MAX_MODEL_BYTES:
-                return {"status": "failed", "message": "Taille des exports invalide ou supérieure au quota."}
+                return BuildError("SIZE").details
             model_id = f"model-{uuid4().hex}"
             if source is not None:
                 (output / SOURCE_NAME).write_bytes(source.encode("utf-8"))
                 (output / "revision.json").write_text(
                     json.dumps({"parent_model_id": parent, "language": language}), encoding="utf-8")
             output.rename(store / model_id)
+        except BuildError as exc:
+            return exc.details
         except subprocess.TimeoutExpired:
-            return {"status": "failed", "message": "Délai de génération FreeCAD dépassé."}
-        except (OSError, subprocess.CalledProcessError) as exc:
+            return BuildError("TIMEOUT").details
+        except subprocess.CalledProcessError as exc:
+            print(f"FreeCAD: exit {exc.returncode}", file=sys.stderr)
+            return BuildError("WORKER").details
+        except OSError as exc:
             print(f"FreeCAD: {type(exc).__name__}", file=sys.stderr)
-            return {"status": "failed", "message": "FreeCAD n’a pas pu générer ou vérifier les exports."}
+            return BuildError("STORAGE").details
 
     if source is not None:
         return {"status": "generated", "model_id": model_id, "parent_model_id": parent,
@@ -88,13 +100,22 @@ def process_request(data, store, build, *, source=None, parent=None, language="c
 
 def run_worker(request_file, output):
     flag = "--script" if request_file.name == SOURCE_NAME else "--request"
-    subprocess.run(
-        [sys.executable, "-m", "worker", str(output), flag, str(request_file)],
+    diagnostic = output.parent / "diagnostic.json"
+    process = subprocess.run(
+        [sys.executable, "-m", "worker", str(output), flag, str(request_file),
+         "--diagnostic", str(diagnostic)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env={key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "HOME", "LANG")
              if key in os.environ},
-        timeout=BUILD_TIMEOUT, check=True,
+        timeout=BUILD_TIMEOUT, check=False,
     )
+    if process.returncode and diagnostic.is_file():
+        try:
+            info = json.loads(diagnostic.read_text(encoding="utf-8"))
+            raise BuildError(info["code"], info.get("line"), info.get("operation"))
+        except (KeyError, TypeError, json.JSONDecodeError):
+            pass
+    process.check_returncode()
 
 
 def sandbox_exchange(endpoint, payload, limit):
@@ -123,11 +144,16 @@ def sandbox_exchange(endpoint, payload, limit):
 
 
 def run_isolated(endpoint, request_file, output):
-    data = sandbox_exchange(endpoint, request_file.read_bytes(), MAX_MODEL_BYTES + HEADER.size)
+    source = request_file.read_bytes()
     try:
+        data = sandbox_exchange(endpoint, source, MAX_MODEL_BYTES + HEADER.size)
         exports = list(unpack_exports(data))
+    except BuildError:
+        raise
+    except OSError as exc:
+        raise BuildError("SANDBOX") from exc
     except ValueError as exc:
-        raise OSError("Réponse invalide du service FreeCAD isolé") from exc
+        raise BuildError("PROTOCOL") from exc
     output.mkdir()
     for name, contents in exports:
         (output / name).write_bytes(contents)

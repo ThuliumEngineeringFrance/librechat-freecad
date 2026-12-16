@@ -7,7 +7,79 @@ import sys
 import tempfile
 import unittest
 
-from worker.smoke_box import check_solid
+from unittest.mock import MagicMock, patch
+
+from worker.cad_script import generate, parse
+from worker.errors import BuildError
+from worker.smoke_box import check_solid, main
+
+
+class DiagnosticTest(unittest.TestCase):
+    def setUp(self):
+        self.app, self.part, self.mesh, self.mesh_part = (MagicMock() for _ in range(4))
+        modules = patch.dict(sys.modules, FreeCAD=self.app, Part=self.part, Mesh=self.mesh, MeshPart=self.mesh_part)
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.shape = self.part.makeBox.return_value
+        self.shape.isNull.return_value = False
+        self.shape.isValid.return_value = True
+        self.shape.Solids = [self.shape]
+        self.shape.Volume = 1
+        for axis in 'XYZ':
+            setattr(self.shape.BoundBox, axis + 'Min', 0)
+            setattr(self.shape.BoundBox, axis + 'Max', 1)
+            setattr(self.shape.BoundBox, axis + 'Length', 1)
+        self.app.openDocument.return_value.getObject.return_value.Shape = self.shape
+        self.part.Shape.return_value = self.shape
+        self.steps = parse('# header\n\nresult = box(1,1,1)')
+
+    def assert_failure(self, code, operation=False):
+        with self.assertRaises(BuildError) as caught:
+            generate(Path('.'), self.steps)
+        expected = BuildError(code, 3, 'box') if operation else BuildError(code)
+        self.assertEqual(caught.exception.details, expected.details)
+
+    def test_geometry(self):
+        for code, target, attr, value in (
+            ('NULL_SHAPE', self.shape, 'isNull', lambda: True),
+            ('INVALID_SHAPE', self.shape, 'isValid', lambda: False),
+            ('NO_SOLID', self.shape, 'Solids', []),
+            ('MULTIPLE_SOLIDS', self.shape, 'Solids', [1, 2]),
+            ('VOLUME', self.shape, 'Volume', math.nan),
+            ('BOUNDS', self.shape.BoundBox, 'XMax', 1001),
+        ):
+            with self.subTest(code=code), patch.object(target, attr, value):
+                self.assert_failure(code, operation=True)
+
+    def test_stages(self):
+        doc = self.app.newDocument.return_value
+        for code, method in (
+            ('INIT', self.app.newDocument), ('OPERATION', self.part.makeBox),
+            ('RECOMPUTE', doc.recompute), ('FCSTD', doc.saveAs), ('STEP', self.shape.exportStep),
+            ('STL', self.mesh_part.meshFromShape.return_value.write), ('CHECK_FCSTD', self.app.openDocument),
+            ('CHECK_STEP', self.shape.read), ('CHECK_STL', self.mesh.Mesh),
+        ):
+            with self.subTest(code=code):
+                method.side_effect = RuntimeError('private')
+                try:
+                    self.assert_failure(code, operation=code == 'OPERATION')
+                finally:
+                    method.side_effect = None
+        self.mesh.Mesh.return_value.isSolid.return_value = False
+        self.assert_failure('OPEN_MESH')
+
+    def test_cli_writes_only_safe_details_and_discards_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script, output, diagnostic = root / 'source', root / 'model', root / 'error.json'
+            script.write_text('result = box(1,1,1)', encoding='utf-8')
+            self.part.makeBox.side_effect = RuntimeError('private')
+            argv = ['worker', str(output), '--script', str(script), '--diagnostic', str(diagnostic)]
+            with patch.object(sys, 'argv', argv), patch('sys.stderr'), self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertEqual(json.loads(diagnostic.read_text(encoding='utf-8')), BuildError('OPERATION', 1, 'box').details)
+            self.assertEqual(set(root.iterdir()), {script, diagnostic})
 
 
 @unittest.skipUnless(find_spec("FreeCAD"), "Nécessite un Python avec FreeCAD")

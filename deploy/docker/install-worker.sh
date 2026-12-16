@@ -262,7 +262,7 @@ if [ "$sandbox_enabled" -eq 1 ]; then
     sudo install -d -m 0755 "$sandbox_code/worker"
     sudo install -m 0644 "$repo/worker/sandbox_probe.py" \
         "$repo/worker/sandbox_runner.py" "$repo/worker/sandbox_service.py" \
-        "$repo/worker/preview_renderer.py" "$sandbox_code/worker/"
+        "$repo/worker/errors.py" "$repo/worker/preview_renderer.py" "$sandbox_code/worker/"
     sudo install -m 0644 "$scratch/$sandbox_unit.socket" "$scratch/$sandbox_unit@.service" /etc/systemd/system/
 fi
 sudo systemctl daemon-reload

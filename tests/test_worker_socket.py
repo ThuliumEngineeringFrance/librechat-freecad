@@ -27,6 +27,25 @@ def fake_build(request_file, output):
 
 
 class WorkerStoreTest(unittest.TestCase):
+    def test_script_diagnostics_preserve_store(self):
+        from worker.sandbox_runner import error_frame
+        from worker.socket_service import run_isolated
+
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root)
+            result = process_request(b'', store, fake_build, source='\nresult = box(-1,2,3)')
+            self.assertEqual((result['status'], result['line']), ('invalid', 2))
+            for frame, code in [(error_frame('NAME', 2), 'NAME'), (b'secret', 'PROTOCOL')]:
+                with patch('worker.socket_service.sandbox_exchange', return_value=frame):
+                    result = process_request(b'', store, lambda f, out: run_isolated(None, f, out),
+                                             source='\nresult = unknown', language='python')
+                self.assertEqual(result['code'], code)
+                self.assertTrue(result['hint'])
+                self.assertNotIn('secret', str(result))
+                if code == 'NAME':
+                    self.assertEqual(result['line'], 2)
+            self.assertEqual(list(store.iterdir()), [])
+
     def test_limits_and_errors_preserve_store(self):
         with tempfile.TemporaryDirectory() as root:
             store = Path(root)

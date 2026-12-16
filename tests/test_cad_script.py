@@ -10,6 +10,18 @@ class CadScriptTest(unittest.TestCase):
         self.assertEqual(steps["hole"], ("move", ("pin", 5, 5, 0)))
         self.assertEqual(steps["result"], ("cut", ("base", "hole")))
 
+    def test_source_lines_and_safe_errors(self):
+        steps = parse("# header\n\nresult = box(1, 2, 3)")
+        self.assertEqual(steps.lines["result"], 3)
+        for source, line in (("\nresult = (", 2), ("\nprivate = box(1,2,3)", 2),
+                             ("result = box(1,\nprivate, 3)", 2), ("\nimport private", 2),
+                             ("result = cut(\nprivate, private)", 2), ("", None)):
+            with self.subTest(source=source):
+                with self.assertRaises(ValueError) as caught:
+                    parse(source)
+                self.assertEqual(caught.exception.line, line)
+                self.assertNotIn("private", str(caught.exception))
+
     def test_rejects_unsupported_syntax(self):
         for source in (
             "import FreeCAD\nresult = box(1, 1, 1)",

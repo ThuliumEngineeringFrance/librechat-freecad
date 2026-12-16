@@ -8,23 +8,33 @@ import sys
 from tempfile import TemporaryFile
 from time import monotonic
 
+from .errors import BuildError
 from .preview_renderer import PNG, VIEWS
 from .sandbox_probe import sandbox_command
-from .sandbox_runner import HEADER, MAX_EXPORT_BYTES, NAMES
+from .sandbox_runner import CODES, HEADER, MAX_EXPORT_BYTES, MAX_PYTHON_BYTES, NAMES, error_frame
 
-
-MAX_PYTHON_BYTES = 5000
 BUILD_SECONDS = 20
 MAX_PREVIEW_BYTES = 2 * 1024 * 1024
 PREVIEW_PREFIX = b"\x00preview:"
 
 
-def unpack_exports(data):
+def check_error(data):
+    """Accept complete exports or raise a validated, text-free build failure."""
     if len(data) < HEADER.size:
         raise ValueError("En-tête des exports manquant")
     sizes = HEADER.unpack_from(data)
+    if sizes[0] == 0:
+        _, identifier, line = sizes
+        if len(data) != HEADER.size or not 1 <= identifier <= len(CODES) or line > MAX_PYTHON_BYTES + 1:
+            raise ValueError("Cadre d’erreur invalide")
+        raise BuildError(CODES[identifier - 1], line or None)
     if not all(sizes) or sum(sizes) > MAX_EXPORT_BYTES or len(data) != HEADER.size + sum(sizes):
         raise ValueError("Cadre des exports invalide")
+
+
+def unpack_exports(data):
+    check_error(data)
+    sizes = HEADER.unpack_from(data)
     position = HEADER.size
     for name, size in zip(NAMES, sizes, strict=True):
         yield name, data[position:position + size]
@@ -48,9 +58,9 @@ def capture(argv, fds, limit=HEADER.size + MAX_EXPORT_BYTES):
                         break
                     data.extend(chunk)
                     if len(data) > limit:
-                        raise ValueError("Exports trop volumineux")
+                        raise BuildError("SIZE")
             if process.wait(timeout=max(0, deadline - monotonic())):
-                raise ValueError("Échec du calcul FreeCAD isolé")
+                raise BuildError("SANDBOX")
             return bytes(data)
         finally:
             if process.poll() is None:
@@ -60,7 +70,7 @@ def capture(argv, fds, limit=HEADER.size + MAX_EXPORT_BYTES):
 
 def build(source, *, runtime_prefix=None):
     if not source or len(source) > MAX_PYTHON_BYTES:
-        raise ValueError("Taille du script invalide")
+        raise BuildError("SIZE")
     with TemporaryFile() as passwd, TemporaryFile() as script, TemporaryFile() as model:
         passwd.write(f"freecad:x:{os.getuid()}:{os.getgid()}:FreeCAD:/tmp:/nonexistent\n".encode("ascii"))
         script.write(Path(__file__).with_name("sandbox_runner.py").read_bytes())
@@ -70,8 +80,7 @@ def build(source, *, runtime_prefix=None):
         args, lib = sandbox_command(passwd.fileno(), script.fileno(),
                                     runtime_prefix=runtime_prefix, source_fd=model.fileno())
         data = capture(args + [lib], (passwd.fileno(), script.fileno(), model.fileno()))
-    for _ in unpack_exports(data):
-        pass
+    check_error(data)
     return data
 
 
@@ -102,7 +111,17 @@ def main():
                 raise ValueError("Vue absente")
             data = render_preview(stream.read(MAX_EXPORT_BYTES + 1), view[:-1].decode("ascii"))
         else:
-            data = build(head + stream.read(MAX_PYTHON_BYTES + 1 - len(head)))
+            source = head + stream.read(MAX_PYTHON_BYTES + 1 - len(head))
+            try:
+                data = build(source)
+            except BuildError as exc:
+                data = error_frame(exc.code, exc.line)
+            except subprocess.TimeoutExpired:
+                data = error_frame("TIMEOUT")
+            except OSError:
+                data = error_frame("SANDBOX")
+            except ValueError:
+                data = error_frame("PROTOCOL")
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
     except (OSError, ValueError, subprocess.TimeoutExpired):

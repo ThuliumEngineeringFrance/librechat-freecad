@@ -233,6 +233,8 @@ FREECAD_SHARE_MINUTES=10 \
   sh deploy/docker/install-worker.sh "$HOME/librechat"
 ```
 
+En cas d’échec de génération, lire `code`, `stage`, `message` et `hint` lorsqu’ils sont présents. `line` désigne la ligne du script soumis (à partir de 1) et `operation` l’opération CAO en cause, si elle est connue. Le service Python ne transmet ni les messages d’exception bruts ni la sortie du script. Mettre à jour ensemble le worker et le service isolé avec `install-worker.sh`.
+
 L’installateur vérifie Bubblewrap, les exports et la terminaison sur délai, puis teste la génération via le socket privé du service. Il recrée uniquement le conteneur API pour recharger le plugin. Ajouter `build_freecad_python`, `get_cad_script` et, si activé, `share_model` dans l’Agent Builder. `build_freecad_python` reçoit jusqu’à 5 000 octets de Python UTF-8. Le script doit assigner une `Part.Shape` solide à `result`, en millimètres, par exemple :
 
 ```python

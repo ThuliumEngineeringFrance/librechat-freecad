@@ -1,4 +1,8 @@
+from io import BytesIO
 import json
+import subprocess
+import sys
+from unittest.mock import patch
 import os
 from pathlib import Path
 import socket
@@ -8,6 +12,8 @@ from threading import Thread
 from types import SimpleNamespace
 import unittest
 
+from worker import sandbox_runner as runner, sandbox_service as service
+from worker.errors import BuildError
 from worker.sandbox_runner import HEADER, MAX_EXPORT_BYTES, NAMES
 from worker.preview_renderer import PNG, VIEWS, render
 from worker.sandbox_service import PREVIEW_PREFIX, build, render_preview, unpack_exports
@@ -25,6 +31,48 @@ class ExportProtocolTest(unittest.TestCase):
                       HEADER.pack(MAX_EXPORT_BYTES, 1, 1)):
             with self.subTest(frame=frame), self.assertRaises(ValueError):
                 list(unpack_exports(frame))
+
+    def test_error_protocol(self):
+        self.assertIsNone(service.check_error(FRAME))
+        for code in runner.CODES:
+            frame = runner.error_frame(code, 7)
+            self.assertEqual(frame[:4], bytes(4))
+            with self.assertRaises(BuildError) as caught:
+                service.check_error(frame)
+            self.assertEqual((caught.exception.code, caught.exception.line), (code, 7))
+        for bad in (b'', frame[:-1], frame + b'secret', HEADER.pack(0, 0, 0),
+                    HEADER.pack(0, len(runner.CODES) + 1, 0), HEADER.pack(0, 1, 2**32 - 1), FRAME[:-1]):
+            with self.assertRaises(ValueError) as caught:
+                service.check_error(bad)
+            self.assertNotIsInstance(caught.exception, BuildError)
+
+    def test_runner_reports_only_model_location_and_code(self):
+        modules = dict(FreeCAD=SimpleNamespace(), MeshPart=SimpleNamespace(), Part=SimpleNamespace(Shape=int))
+        for source, code, line in (("\nsecret =", "SYNTAX", 2), ("\nsecret", "NAME", 2),
+                                   ("def f():\n    1/0\nf()", "DIVISION", 2),
+                                   ("raise SystemExit('secret')", "PYTHON", 1),
+                                   ("pass", "MISSING_RESULT", None), ("result=None", "RESULT_TYPE", None)):
+            def execute(path, run_name):
+                namespace = {}
+                exec(compile(source, path, 'exec'), namespace)
+                return namespace
+
+            with self.subTest(code=code), patch.dict(sys.modules, modules), patch.object(sys, 'path', sys.path[:]), \
+                    patch.object(runner.runpy, 'run_path', execute):
+                self.assertEqual(runner.run(''), runner.error_frame(code, line))
+
+    def test_service_forwards_only_bounded_errors(self):
+        frame = runner.error_frame('KEY', 3)
+        for failure, expected in ((BuildError('KEY', 3), frame),
+                                  (ValueError('secret'), runner.error_frame('PROTOCOL')),
+                                  (OSError('secret'), runner.error_frame('SANDBOX')),
+                                  (subprocess.TimeoutExpired('secret', 1), runner.error_frame('TIMEOUT'))):
+            output = BytesIO()
+            with patch.object(service, 'build', side_effect=failure), \
+                    patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO(SOURCE.encode()))), \
+                    patch.object(sys, 'stdout', SimpleNamespace(buffer=output)):
+                service.main()
+            self.assertEqual(output.getvalue(), expected)
 
     def test_projection_changes_with_view(self):
         points = [(0, 0, 0), (1, 0, 0), (1, 2, 1), (0, 1, 2)]
